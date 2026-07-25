@@ -1,5 +1,4 @@
 import os
-import re
 import sys
 import shutil
 import subprocess
@@ -20,24 +19,6 @@ RAW_EXTENSIONS = {
 def is_apple_double(path):
     """AppleDouble sidecar files (e.g. "._IMG_1234.CR2") created by macOS."""
     return path.name.startswith("._")
-
-
-XMP_RATING_RE = re.compile(rb'xmp:Rating(?:="(-?\d+)"|>(-?\d+)<)')
-
-
-def read_xmp_rating(xmp_path):
-    """Read xmp:Rating straight out of a .xmp sidecar file's XML/RDF text."""
-    try:
-        data = xmp_path.read_bytes()
-    except OSError:
-        return None
-    match = XMP_RATING_RE.search(data)
-    if not match:
-        return None
-    try:
-        return int(match.group(1) or match.group(2))
-    except ValueError:
-        return None
 
 
 def format_time(seconds):
@@ -193,14 +174,16 @@ class ExporterApp:
         exiftool_path = base_dir / "exiftool" / binary_name
         return str(exiftool_path) if exiftool_path.is_file() else None
 
-    def find_rated_jpegs(self, exiftool, folder, min_rating=3):
-        """Find JPEGs with an embedded Rating >= min_rating in one exiftool
-        call, instead of spawning a subprocess per file."""
+    def find_rated_files(self, exiftool, folder, min_rating=3):
+        """Find JPEGs (embedded Rating) and .xmp sidecars (Rating in the XMP
+        itself) with Rating >= min_rating in one exiftool call, instead of
+        spawning a subprocess per file or hand-parsing XMP separately."""
         cmd = [
             exiftool,
             "-r",
             "-ext", "jpg",
             "-ext", "jpeg",
+            "-ext", "xmp",
             "-if", f"$Rating and $Rating >= {min_rating}",
             "-p", "$Directory/$FileName",
             "-q", "-q",
@@ -354,29 +337,10 @@ class ExporterApp:
                 ):
                     moved_files.setdefault(path.stem.casefold(), []).append(path)
 
-            xmp_files = [
-                path for path in dst.rglob("*")
-                if path.is_file()
-                and path.suffix.lower() == ".xmp"
-                and not is_apple_double(path)
-            ]
-            self.write(f"Found {len(xmp_files)} XMP files in output folder")
-
-            ranked_names = set()
-            for xmp in xmp_files:
-                rating = read_xmp_rating(xmp)
-                if rating is None:
-                    self.write(f"No valid Rating: {xmp.name}")
-                    continue
-                if rating >= 3:
-                    ranked_names.add(xmp.stem.casefold())
-
-            # Many tools (Bridge, Lightroom, Capture One...) write the rating
-            # straight into the JPEG's own metadata instead of a .xmp sidecar.
-            # One batched exiftool call finds those without a per-file subprocess.
-            embedded_ranked = self.find_rated_jpegs(exiftool, dst, min_rating=3)
-            self.write(f"Found {len(embedded_ranked)} JPEG files with embedded Rating >= 3")
-            ranked_names |= embedded_ranked
+            # Covers both JPEGs with an embedded Rating and .xmp sidecars,
+            # in one batched exiftool call rather than a subprocess per file.
+            ranked_names = self.find_rated_files(exiftool, dst, min_rating=3)
+            self.write(f"Found {len(ranked_names)} rated files (JPEG + XMP) in output folder")
 
             moved = 0
             already_moved = 0
