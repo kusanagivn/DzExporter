@@ -163,10 +163,10 @@ class ExporterApp:
         ).start()
 
     def get_exiftool(self):
-        """Use the exiftool binary bundled in lib/ (exiftool.exe on Windows)."""
+        """Use the exiftool binary bundled in exiftool/ (exiftool.exe on Windows)."""
         base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
         binary_name = "exiftool.exe" if sys.platform.startswith("win") else "exiftool"
-        exiftool_path = base_dir / "lib" / binary_name
+        exiftool_path = base_dir / "exiftool" / binary_name
         return str(exiftool_path) if exiftool_path.is_file() else None
 
     def extract(self, raw_file, out_file):
