@@ -26,7 +26,7 @@ exe = EXE(
     pyz,
     a.scripts,
     [],
-    name="exporter",
+    name="DzExporter",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -51,13 +51,13 @@ coll = COLLECT(
     strip=False,
     upx=True,
     upx_exclude=[],
-    name="exporter",
+    name="DzExporter",
 )
 
 if sys.platform == "darwin":
     app = BUNDLE(
         coll,
-        name="Embedded JPEG Exporter.app",
+        name="DzExporter.app",
         icon="icon.icns",
         bundle_identifier="com.dz.exporter",
     )

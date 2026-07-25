@@ -16,7 +16,7 @@ fail() {
     exit 1
 }
 
-echo "==> Đang build Embedded JPEG Exporter cho Windows"
+echo "==> Đang build DzExporter cho Windows"
 echo "    Thư mục dự án: $ROOT_DIR"
 
 case "$(uname -s)" in
@@ -48,7 +48,7 @@ echo "==> Chạy PyInstaller"
     --workpath "$ROOT_DIR/build" \
     "$SPEC_FILE"
 
-EXE_PATH="$ROOT_DIR/dist/exporter/exporter.exe"
+EXE_PATH="$ROOT_DIR/dist/DzExporter/DzExporter.exe"
 [[ -f "$EXE_PATH" ]] || fail "Build hoàn tất nhưng không tìm thấy: $EXE_PATH"
 
 echo
@@ -56,4 +56,4 @@ echo "Build thành công:"
 echo "  $EXE_PATH"
 echo
 echo "Chạy ứng dụng bằng cách mở:"
-echo "  dist/exporter/exporter.exe"
+echo "  dist/DzExporter/DzExporter.exe"

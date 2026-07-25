@@ -31,7 +31,7 @@ def format_time(seconds):
 class ExporterApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Embedded JPEG Exporter")
+        self.root.title("DzExporter")
         self.root.geometry("760x550")
 
         self.input_dir = tk.StringVar()
@@ -50,7 +50,7 @@ class ExporterApp:
             tk.Label(header, image=self.logo_image).pack(side="left", padx=(180, 10))
         tk.Label(
             header,
-            text="Embedded JPEG Exporter",
+            text="DzExporter",
             font=("TkDefaultFont", 18, "bold"),
         ).pack(side="left", anchor="center")
 
