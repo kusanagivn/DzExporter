@@ -7,7 +7,7 @@ import queue
 from io import BytesIO
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 import time
 from PIL import Image
 
@@ -66,21 +66,42 @@ class ExporterApp:
         tk.Entry(row2, textvariable=self.output_dir).pack(side="left", fill="x", expand=True)
         tk.Button(row2, text="Browse", command=self.pick_output).pack(side="left", padx=5)
 
+        notebook = ttk.Notebook(self.root)
+        notebook.pack(fill="x", padx=10, pady=10)
+
+        step1 = tk.Frame(notebook)
+        tk.Label(
+            step1,
+            text="Extract the embedded JPEG from each RAW file in Input Folder "
+                 "and save it to Output Folder.",
+            wraplength=700,
+            justify="left",
+        ).pack(anchor="w", padx=10, pady=(10, 6))
         self.btn = tk.Button(
-            self.root,
+            step1,
             text="Export Embedded JPEG",
             height=2,
             command=self.start
         )
         self.btn.pack(fill="x", padx=10, pady=10)
+        notebook.add(step1, text="Step 1: Export")
 
+        step2 = tk.Frame(notebook)
+        tk.Label(
+            step2,
+            text="After rating the JPEGs in Output Folder, move the matching "
+                 "RAW files (Rating >= 3) into Input Folder/Selected.",
+            wraplength=700,
+            justify="left",
+        ).pack(anchor="w", padx=10, pady=(10, 6))
         self.move_btn = tk.Button(
-            self.root,
+            step2,
             text="Move Rating Photo",
             height=2,
             command=self.move_rating_photos
         )
         self.move_btn.pack(fill="x", padx=10, pady=10)
+        notebook.add(step2, text="Step 2: Move Rated")
 
         log_frame = tk.Frame(self.root)
         log_frame.pack(fill="both", expand=True, padx=10, pady=(0, 6))
