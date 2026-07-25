@@ -32,7 +32,7 @@ class ExporterApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Embedded JPEG Exporter")
-        self.root.geometry("760x500")
+        self.root.geometry("760x550")
 
         self.input_dir = tk.StringVar()
         self.output_dir = tk.StringVar()
