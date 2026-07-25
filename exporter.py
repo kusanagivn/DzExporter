@@ -193,6 +193,30 @@ class ExporterApp:
         exiftool_path = base_dir / "exiftool" / binary_name
         return str(exiftool_path) if exiftool_path.is_file() else None
 
+    def find_rated_jpegs(self, exiftool, folder, min_rating=3):
+        """Find JPEGs with an embedded Rating >= min_rating in one exiftool
+        call, instead of spawning a subprocess per file."""
+        cmd = [
+            exiftool,
+            "-r",
+            "-ext", "jpg",
+            "-ext", "jpeg",
+            "-if", f"$Rating and $Rating >= {min_rating}",
+            "-p", "$Directory/$FileName",
+            "-q", "-q",
+            str(folder),
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        names = set()
+        for line in result.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            path = Path(line)
+            if not is_apple_double(path):
+                names.add(path.stem.casefold())
+        return names
+
     def extract(self, raw_file, out_file):
         exiftool = self.get_exiftool()
         if not exiftool:
@@ -300,6 +324,9 @@ class ExporterApp:
     def _move_rating_photos_worker(self, src, dst):
         start_time = time.time()
         try:
+            exiftool = self.get_exiftool()
+            if not exiftool:
+                raise FileNotFoundError("Exiftool not found.")
             if not dst.is_dir():
                 raise FileNotFoundError(f"Output folder not found: {dst}")
 
@@ -343,6 +370,13 @@ class ExporterApp:
                     continue
                 if rating >= 3:
                     ranked_names.add(xmp.stem.casefold())
+
+            # Many tools (Bridge, Lightroom, Capture One...) write the rating
+            # straight into the JPEG's own metadata instead of a .xmp sidecar.
+            # One batched exiftool call finds those without a per-file subprocess.
+            embedded_ranked = self.find_rated_jpegs(exiftool, dst, min_rating=3)
+            self.write(f"Found {len(embedded_ranked)} JPEG files with embedded Rating >= 3")
+            ranked_names |= embedded_ranked
 
             moved = 0
             already_moved = 0
