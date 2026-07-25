@@ -288,8 +288,6 @@ class ExporterApp:
             self.root.after(0, lambda: messagebox.showerror("Error", "Please select an output folder."))
             return
 
-        self.root.after(0, lambda: self.btn.config(state="disabled"))
-        self.root.after(0, lambda: self.move_btn.config(state="disabled"))
         try:
             threading.Thread(
                 target=self._move_rating_photos_worker,
@@ -298,8 +296,6 @@ class ExporterApp:
             ).start()
         except Exception as error:
             self.write(f"ERROR starting move: {error}")
-        self.root.after(0, lambda: self.btn.config(state="disabled"))
-        self.root.after(0, lambda: self.move_btn.config(state="disabled"))
 
     def _move_rating_photos_worker(self, src, dst):
         start_time = time.time()
@@ -321,6 +317,16 @@ class ExporterApp:
                 ):
                     input_files.setdefault(path.stem.casefold(), []).append(path)
 
+            # Files already moved by a previous run — still valid, not an error.
+            moved_files = {}
+            for path in selected_dir.rglob("*"):
+                if (
+                    path.is_file()
+                    and path.suffix.lower() in RAW_EXTENSIONS
+                    and not is_apple_double(path)
+                ):
+                    moved_files.setdefault(path.stem.casefold(), []).append(path)
+
             xmp_files = [
                 path for path in dst.rglob("*")
                 if path.is_file()
@@ -339,13 +345,20 @@ class ExporterApp:
                     ranked_names.add(xmp.stem.casefold())
 
             moved = 0
+            already_moved = 0
             missing = 0
             failed = 0
             for name in sorted(ranked_names):
                 matches = input_files.get(name, [])
                 if not matches:
-                    missing += 1
-                    self.write(f"Not found in input: {name}")
+                    previously_moved = moved_files.get(name, [])
+                    if previously_moved:
+                        already_moved += len(previously_moved)
+                        for path in previously_moved:
+                            self.write(f"Already moved: {path.name}")
+                    else:
+                        missing += 1
+                        self.write(f"Not found in input: {name}")
                     continue
                 for source in matches:
                     destination = selected_dir / source.name
@@ -362,6 +375,7 @@ class ExporterApp:
             self.write("========== MOVE RATING PHOTO DONE ==========")
             self.write(f"Rating >= 3: {len(ranked_names)}")
             self.write(f"Moved: {moved}")
+            self.write(f"Already moved: {already_moved}")
             self.write(f"Not found: {missing}")
             self.write(f"Failed: {failed}")
             self.write(f"Total time: {format_time(time.time() - start_time)}")
@@ -374,9 +388,6 @@ class ExporterApp:
                     "Error", error_message
                 ),
             )
-        finally:
-            self.root.after(0, lambda: self.btn.config(state="normal"))
-            self.root.after(0, lambda: self.move_btn.config(state="normal"))
 
 
 if __name__ == "__main__":
