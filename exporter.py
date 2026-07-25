@@ -50,7 +50,7 @@ class ExporterApp:
             tk.Label(header, image=self.logo_image).pack(side="left", padx=(180, 10))
         tk.Label(
             header,
-            text="DzExporter",
+            text="Dz RAW Exporter",
             font=("TkDefaultFont", 18, "bold"),
         ).pack(side="left", anchor="center")
 
