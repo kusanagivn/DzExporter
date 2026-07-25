@@ -163,14 +163,11 @@ class ExporterApp:
         ).start()
 
     def get_exiftool(self):
-        """Find exiftool when launched from a shell or from Finder."""
-        candidates = [
-            shutil.which("exiftool"),
-            "/opt/homebrew/bin/exiftool",
-            "/usr/local/bin/exiftool",
-            "/usr/bin/exiftool",
-        ]
-        return next((path for path in candidates if path and os.path.isfile(path)), None)
+        """Use the exiftool binary bundled in lib/ (exiftool.exe on Windows)."""
+        base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+        binary_name = "exiftool.exe" if sys.platform.startswith("win") else "exiftool"
+        exiftool_path = base_dir / "lib" / binary_name
+        return str(exiftool_path) if exiftool_path.is_file() else None
 
     def extract(self, raw_file, out_file):
         exiftool = self.get_exiftool()
