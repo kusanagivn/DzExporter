@@ -1,6 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
+import sys
 
 block_cipher = None
+icon_file = "icon.ico" if sys.platform.startswith("win") else "icon.icns"
 
 
 a = Analysis(
@@ -37,7 +39,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon="icon.icns",
+    icon=icon_file,
     exclude_binaries=True,
 )
 
@@ -52,9 +54,10 @@ coll = COLLECT(
     name="exporter",
 )
 
-app = BUNDLE(
-    coll,
-    name="Embedded JPEG Exporter.app",
-    icon="icon.icns",
-    bundle_identifier="com.dz.exporter",
-)
+if sys.platform == "darwin":
+    app = BUNDLE(
+        coll,
+        name="Embedded JPEG Exporter.app",
+        icon="icon.icns",
+        bundle_identifier="com.dz.exporter",
+    )
