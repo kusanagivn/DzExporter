@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import shutil
 import subprocess
@@ -19,6 +20,24 @@ RAW_EXTENSIONS = {
 def is_apple_double(path):
     """AppleDouble sidecar files (e.g. "._IMG_1234.CR2") created by macOS."""
     return path.name.startswith("._")
+
+
+XMP_RATING_RE = re.compile(rb'xmp:Rating(?:="(-?\d+)"|>(-?\d+)<)')
+
+
+def read_xmp_rating(xmp_path):
+    """Read xmp:Rating straight out of a .xmp sidecar file's XML/RDF text."""
+    try:
+        data = xmp_path.read_bytes()
+    except OSError:
+        return None
+    match = XMP_RATING_RE.search(data)
+    if not match:
+        return None
+    try:
+        return int(match.group(1) or match.group(2))
+    except ValueError:
+        return None
 
 
 def format_time(seconds):
@@ -285,9 +304,6 @@ class ExporterApp:
     def _move_rating_photos_worker(self, src, dst):
         start_time = time.time()
         try:
-            exiftool = self.get_exiftool()
-            if not exiftool:
-                raise FileNotFoundError("Exiftool not found.")
             if not dst.is_dir():
                 raise FileNotFoundError(f"Output folder not found: {dst}")
 
@@ -305,32 +321,22 @@ class ExporterApp:
                 ):
                     input_files.setdefault(path.stem.casefold(), []).append(path)
 
-            output_files = [
+            xmp_files = [
                 path for path in dst.rglob("*")
                 if path.is_file()
-                and path.suffix.lower() in {".jpg", ".jpeg"}
+                and path.suffix.lower() == ".xmp"
                 and not is_apple_double(path)
             ]
-            self.write(f"Found {len(output_files)} JPEG files in output folder")
+            self.write(f"Found {len(xmp_files)} XMP files in output folder")
 
             ranked_names = set()
-            for image in output_files:
-                result = subprocess.run(
-                    [exiftool, "-s3", "-Rating", str(image)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if result.returncode != 0:
-                    self.write(f"Cannot read Rating: {image.name}")
-                    continue
-                try:
-                    rating = int(result.stdout.strip())
-                except ValueError:
-                    self.write(f"No valid Rating: {image.name}")
+            for xmp in xmp_files:
+                rating = read_xmp_rating(xmp)
+                if rating is None:
+                    self.write(f"No valid Rating: {xmp.name}")
                     continue
                 if rating >= 3:
-                    ranked_names.add(image.stem.casefold())
+                    ranked_names.add(xmp.stem.casefold())
 
             moved = 0
             missing = 0
