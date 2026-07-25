@@ -32,7 +32,7 @@ class ExporterApp:
     def __init__(self, root):
         self.root = root
         self.root.title("DzExporter")
-        self.root.geometry("760x550")
+        self.root.geometry("800x600")
 
         self.input_dir = tk.StringVar()
         self.output_dir = tk.StringVar()
@@ -117,7 +117,7 @@ class ExporterApp:
         footer.pack(fill="x", side="bottom", padx=10, pady=(0, 8))
         tk.Label(
             footer,
-            text="Created by Dzung Tran Photography",
+            text="Created by Dzung Tran Photography - Version 0.1-beta",
             fg="gray",
         ).pack()
 
