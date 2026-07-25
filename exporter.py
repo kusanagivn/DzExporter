@@ -16,6 +16,11 @@ RAW_EXTENSIONS = {
     ".rw2", ".orf", ".dng", ".pef", ".srw"
 }
 
+def is_apple_double(path):
+    """AppleDouble sidecar files (e.g. "._IMG_1234.CR2") created by macOS."""
+    return path.name.startswith("._")
+
+
 def format_time(seconds):
     hours = int(seconds // 3600)
     minutes = int((seconds % 3600) // 60)
@@ -173,7 +178,7 @@ class ExporterApp:
         exiftool = self.get_exiftool()
         if not exiftool:
             raise FileNotFoundError(
-                "Không tìm thấy exiftool. Hãy cài exiftool hoặc đặt tại /usr/local/bin/exiftool."
+                "Exiftool not found. Pls install exiftool or put it at /usr/local/bin/exiftool."
             )
 
         for tag in ("-JpgFromRaw", "-PreviewImage"):
@@ -208,7 +213,7 @@ class ExporterApp:
             dst.mkdir(parents=True, exist_ok=True)
             files = [
                 p for p in src.rglob("*")
-                if p.suffix.lower() in RAW_EXTENSIONS
+                if p.suffix.lower() in RAW_EXTENSIONS and not is_apple_double(p)
             ]
 
             self.write(f"Found {len(files)} RAW files")
@@ -282,7 +287,7 @@ class ExporterApp:
         try:
             exiftool = self.get_exiftool()
             if not exiftool:
-                raise FileNotFoundError("Không tìm thấy exiftool.")
+                raise FileNotFoundError("Exiftool not found.")
             if not dst.is_dir():
                 raise FileNotFoundError(f"Output folder not found: {dst}")
 
@@ -292,12 +297,19 @@ class ExporterApp:
             # Build the input index once. Do not scan Selected again.
             input_files = {}
             for path in src.rglob("*"):
-                if path.is_file() and path.parent != selected_dir and path.suffix.lower() in RAW_EXTENSIONS:
+                if (
+                    path.is_file()
+                    and path.parent != selected_dir
+                    and path.suffix.lower() in RAW_EXTENSIONS
+                    and not is_apple_double(path)
+                ):
                     input_files.setdefault(path.stem.casefold(), []).append(path)
 
             output_files = [
                 path for path in dst.rglob("*")
-                if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg"}
+                if path.is_file()
+                and path.suffix.lower() in {".jpg", ".jpeg"}
+                and not is_apple_double(path)
             ]
             self.write(f"Found {len(output_files)} JPEG files in output folder")
 
