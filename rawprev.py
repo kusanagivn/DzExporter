@@ -138,7 +138,16 @@ def _ascii(w: Window, base: int, e: str, count: int, raw4: bytes) -> str:
         if off < 0 or off + count > w.size:
             return ''
         data = w.get(off, count)
-    return data.split(b'\x00', 1)[0].decode('ascii', 'replace').strip()
+    data = data.split(b'\x00', 1)[0]
+    # EXIF's ASCII type is nominally 7-bit, but tools in the wild (this
+    # tool included, via exiftool) commonly write UTF-8 into it for
+    # Artist/Copyright/ImageDescription. Try UTF-8, fall back to Latin-1
+    # (always succeeds -- 1 byte per code point) rather than mangling
+    # non-ASCII bytes with a lossy 'ascii'/'replace' decode.
+    try:
+        return data.decode('utf-8').strip()
+    except UnicodeDecodeError:
+        return data.decode('latin-1').strip()
 
 
 def _blob_offset(e: str, typ: int, count: int, raw4: bytes):
@@ -358,7 +367,13 @@ def scan_tiff(w: Window) -> list:
 # EXIF extraction (Make/Model/exposure/GPS) for embedding into the output
 # --------------------------------------------------------------------------
 def _read_ifd_tags(w: Window, e: str, base: int, ifd_off: int, wanted: dict):
-    """Read specific tags from a flat IFD. `wanted` maps tag_id -> name.
+    """Read specific tags from a flat IFD. `wanted` maps
+    tag_id -> (name, expected_TIFF_types).
+
+    A tag ID whose on-disk type doesn't match what that tag is supposed
+    to be is skipped -- some vendors (e.g. Panasonic RW2) reuse standard
+    tag IDs for their own unrelated proprietary data, so trusting the ID
+    alone can misread garbage as, say, a resolution rational.
 
     Returns {name: value}: ASCII decoded to str, single-count values
     unwrapped, RATIONAL as (numerator, denominator) tuple(s).
@@ -376,11 +391,14 @@ def _read_ifd_tags(w: Window, e: str, base: int, ifd_off: int, wanted: dict):
         except Exception:
             break
         tag, typ = struct.unpack_from(e + 'HH', ent, 0)
-        if tag not in wanted:
+        spec = wanted.get(tag)
+        if spec is None:
+            continue
+        name, expected_types = spec
+        if typ not in expected_types:
             continue
         count = struct.unpack_from(e + 'I', ent, 4)[0]
         raw4 = ent[8:12]
-        name = wanted[tag]
         try:
             if typ == 2:
                 val = _ascii(w, base, e, count, raw4)
@@ -395,20 +413,130 @@ def _read_ifd_tags(w: Window, e: str, base: int, ifd_off: int, wanted: dict):
     return out
 
 
-_IFD0_TAGS = {0x010F: 'Make', 0x0110: 'Model', 0x0112: 'Orientation',
-              0x0132: 'DateTime', 0x8769: 'ExifIFD', 0x8825: 'GPSIFD'}
-_EXIF_TAGS = {0x9003: 'DateTimeOriginal', 0x829A: 'ExposureTime',
-              0x829D: 'FNumber', 0x8827: 'ISOSpeedRatings',
-              0x920A: 'FocalLength', 0xA434: 'LensModel'}
-_GPS_TAGS = {0x0001: 'GPSLatitudeRef', 0x0002: 'GPSLatitude',
-             0x0003: 'GPSLongitudeRef', 0x0004: 'GPSLongitude',
-             0x0005: 'GPSAltitudeRef', 0x0006: 'GPSAltitude'}
+# IFD0-level tags (also CR3's CMT1 mini-TIFF -- see _cr3_exif_tags).
+# tag_id -> (name, expected TIFF types) -- see _read_ifd_tags for why the
+# type is checked rather than trusting the tag ID alone.
+_IFD0_TAGS = {
+    0x010E: ('ImageDescription', (2,)), 0x010F: ('Make', (2,)),
+    0x0110: ('Model', (2,)), 0x0112: ('Orientation', (3,)),
+    0x011A: ('XResolution', (5,)), 0x011B: ('YResolution', (5,)),
+    0x0128: ('ResolutionUnit', (3,)), 0x0131: ('Software', (2,)),
+    0x0132: ('DateTime', (2,)), 0x013B: ('Artist', (2,)),
+    0x8298: ('Copyright', (2,)),
+    0x8769: ('ExifIFD', (4, 13)), 0x8825: ('GPSIFD', (4, 13)),
+}
+# ExifIFD-level tags (also CR3's CMT2 mini-TIFF).
+_EXIF_TAGS = {
+    0x829A: ('ExposureTime', (5,)), 0x829D: ('FNumber', (5,)),
+    0x8822: ('ExposureProgram', (3,)), 0x8827: ('ISOSpeedRatings', (3,)),
+    0x9003: ('DateTimeOriginal', (2,)), 0x9004: ('CreateDate', (2,)),
+    0x9011: ('OffsetTimeOriginal', (2,)),
+    0x9204: ('ExposureBiasValue', (10,)), 0x9207: ('MeteringMode', (3,)),
+    0x9209: ('Flash', (3,)), 0x920A: ('FocalLength', (5,)),
+    0xA001: ('ColorSpace', (3,)), 0xA002: ('ExifImageWidth', (3, 4)),
+    0xA003: ('ExifImageHeight', (3, 4)), 0xA403: ('WhiteBalance', (3,)),
+    0xA405: ('FocalLengthIn35mmFormat', (3,)), 0xA433: ('LensMake', (2,)),
+    0xA434: ('LensModel', (2,)), 0xA435: ('LensSerialNumber', (2,)),
+}
+# GPSInfo-level tags (also CR3's CMT4 mini-TIFF).
+_GPS_TAGS = {
+    0x0001: ('GPSLatitudeRef', (2,)), 0x0002: ('GPSLatitude', (5,)),
+    0x0003: ('GPSLongitudeRef', (2,)), 0x0004: ('GPSLongitude', (5,)),
+    0x0005: ('GPSAltitudeRef', (1,)), 0x0006: ('GPSAltitude', (5,)),
+}
+
+
+def _bmff_children(w: Window, start: int, end: int):
+    """[(fourcc, body_offset, box_end), ...] for direct child boxes of an
+    ISO-BMFF container in [start, end). Best-effort: stops at the first
+    box it can't parse instead of raising."""
+    out = []
+    off = start
+    while off + 8 <= end:
+        try:
+            hdr = w.get(off, 8)
+        except Exception:
+            break
+        size = struct.unpack('>I', hdr[:4])[0]
+        typ = hdr[4:8]
+        body = off + 8
+        if size == 1:
+            try:
+                size = struct.unpack('>Q', w.get(off + 8, 8))[0]
+            except Exception:
+                break
+            body = off + 16
+        elif size == 0:
+            size = end - off
+        if size < 8 or off + size > end:
+            break
+        out.append((typ, body, off + size))
+        off += size
+    return out
+
+
+_CR3_PREVIEW_UUID = bytes.fromhex('85c0b687820f11e08111f4ce462b6a48')
+
+
+def _cr3_exif_tags(w: Window) -> dict:
+    """Canon CR3: the CNCV/CTBO uuid box (same one holding THMB) also holds
+    CMT1-CMT4 -- each a small self-contained mini-TIFF (its own 'II'/'MM'
+    + magic-42 header, addressed relative to its own start) mirroring
+    IFD0 (CMT1), ExifIFD (CMT2), MakerNotes (CMT3, unused here) and
+    GPSInfo (CMT4)."""
+    try:
+        top = _bmff_children(w, 0, w.size)
+    except Exception:
+        return {}
+    moov = next(((b, e) for t, b, e in top if t == b'moov'), None)
+    if moov is None:
+        return {}
+    result = {}
+    for t, body, end in _bmff_children(w, *moov):
+        if t != b'uuid':
+            continue
+        try:
+            guid = w.get(body, 16)
+        except Exception:
+            continue
+        if guid != _CR3_PREVIEW_UUID:
+            continue
+        for ct, cbody, _cend in _bmff_children(w, body + 16, end):
+            try:
+                head = w.get(cbody, 8)
+                bo = head[:2]
+                e = '<' if bo == b'II' else '>' if bo == b'MM' else None
+                if e is None or struct.unpack(e + 'H', head[2:4])[0] != 42:
+                    continue
+                ifd_off = cbody + struct.unpack(e + 'I', head[4:8])[0]
+            except Exception:
+                continue
+            if ct == b'CMT1':
+                result.update(_read_ifd_tags(w, e, cbody, ifd_off, _IFD0_TAGS))
+            elif ct == b'CMT2':
+                result.update(_read_ifd_tags(w, e, cbody, ifd_off, _EXIF_TAGS))
+            elif ct == b'CMT4':
+                gps = _read_ifd_tags(w, e, cbody, ifd_off, _GPS_TAGS)
+                if gps:
+                    result['GPS'] = gps
+        break
+    result.pop('ExifIFD', None)
+    result.pop('GPSIFD', None)
+    return result
 
 
 def extract_exif_tags(w: Window) -> dict:
-    """Common EXIF tags (Make/Model/exposure/date/GPS) from a TIFF-based
-    RAW's own IFD0 -> ExifIFD -> GPSIFD chain. Empty dict if unsupported
-    (e.g. CR3/RAF, which don't use this container structure)."""
+    """Common EXIF tags (Make/Model/exposure/date/lens/GPS/etc.) from the
+    RAW's own metadata. TIFF-based formats (NEF/ARW/DNG/ORF/RW2/PEF/CR2)
+    read IFD0 -> ExifIFD -> GPSIFD; Canon CR3 reads its CMT1/CMT2/CMT4
+    boxes. Empty dict if unsupported (e.g. RAF) or nothing found."""
+    try:
+        magic = w.get(0, 12)
+    except Exception:
+        return {}
+    if magic[4:8] == b'ftyp':
+        return _cr3_exif_tags(w)
+
     hdr = _tiff_header(w)
     if hdr is None:
         return {}
@@ -444,37 +572,113 @@ def build_exif_app1(tags: dict):
     from PIL import Image
 
     exif = Image.Exif()
-    for name, tag_id in (('Make', 0x010F), ('Model', 0x0110),
-                          ('Orientation', 0x0112), ('DateTime', 0x0132)):
+    for name, tag_id in (
+        ('ImageDescription', 0x010E), ('Make', 0x010F), ('Model', 0x0110),
+        ('Orientation', 0x0112), ('XResolution', 0x011A),
+        ('YResolution', 0x011B), ('ResolutionUnit', 0x0128),
+        ('Software', 0x0131), ('DateTime', 0x0132), ('Artist', 0x013B),
+        ('Copyright', 0x8298),
+    ):
         if name in tags:
-            exif[tag_id] = tags[name]
+            exif[tag_id] = _as_rational(tags[name])
 
     exif_ifd = None
-    rational_exif = {'ExposureTime', 'FNumber', 'FocalLength'}
-    for name, tag_id in (('DateTimeOriginal', 0x9003), ('ExposureTime', 0x829A),
-                          ('FNumber', 0x829D), ('ISOSpeedRatings', 0x8827),
-                          ('FocalLength', 0x920A), ('LensModel', 0xA434)):
+    for tag_id, (name, _types) in _EXIF_TAGS.items():
         if name not in tags:
             continue
         if exif_ifd is None:
             exif_ifd = exif.get_ifd(0x8769)
-        val = tags[name]
-        exif_ifd[tag_id] = _as_rational(val) if name in rational_exif else val
+        exif_ifd[tag_id] = _as_rational(tags[name])
 
     gps = tags.get('GPS')
     if gps:
         gps_ifd = exif.get_ifd(0x8825)
-        rational_gps = {'GPSLatitude', 'GPSLongitude', 'GPSAltitude'}
-        for tag_id, name in _GPS_TAGS.items():
+        for tag_id, (name, _types) in _GPS_TAGS.items():
             if name not in gps:
                 continue
-            val = gps[name]
-            gps_ifd[tag_id] = _as_rational(val) if name in rational_gps else val
+            gps_ifd[tag_id] = _as_rational(gps[name])
 
-    blob = exif.tobytes()
+    try:
+        blob = exif.tobytes()
+    except Exception:
+        return None
     if not blob:
         return None
     return b'\xff\xe1' + struct.pack('>H', len(blob) + 2) + blob
+
+
+def build_xmp_app1(tags: dict):
+    """Minimal XMP packet mirroring Artist/Copyright into dc:creator /
+    dc:rights, for tools (Adobe Bridge, Lightroom) that read XMP instead
+    of/in addition to EXIF. None if neither tag is present."""
+    artist = tags.get('Artist')
+    copyright_ = tags.get('Copyright')
+    if not artist and not copyright_:
+        return None
+    from xml.sax.saxutils import escape
+
+    parts = []
+    if artist:
+        parts.append(
+            '<dc:creator><rdf:Seq><rdf:li>%s</rdf:li></rdf:Seq></dc:creator>'
+            % escape(artist)
+        )
+    if copyright_:
+        parts.append(
+            '<dc:rights><rdf:Alt><rdf:li xml:lang="x-default">%s</rdf:li>'
+            '</rdf:Alt></dc:rights>' % escape(copyright_)
+        )
+    xmp = (
+        '<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="rawprev">'
+        '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        '<rdf:Description rdf:about="" '
+        'xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        + ''.join(parts) +
+        '</rdf:Description></rdf:RDF></x:xmpmeta>'
+        '<?xpacket end="w"?>'
+    ).encode('utf-8')
+    identifier = b'http://ns.adobe.com/xap/1.0/\x00'
+    payload = identifier + xmp
+    if len(payload) + 2 > 65535:
+        return None  # would overflow the 16-bit segment length; skip
+    return b'\xff\xe1' + struct.pack('>H', len(payload) + 2) + payload
+
+
+def _existing_app1_kinds(w: Window, off: int, length: int):
+    """Which of {'exif', 'xmp'} the candidate JPEG's own leading APP1
+    segments already carry (scanned up to a byte budget, not the whole
+    file), so we never insert a duplicate segment."""
+    found = set()
+    budget = min(length, HDR_WINDOW)
+    try:
+        head = w.get(off, budget)
+    except Exception:
+        return found
+    i, n = 2, len(head)  # skip SOI
+    while i + 4 <= n:
+        if head[i] != 0xFF:
+            break
+        marker = head[i + 1]
+        if marker == 0xFF:
+            i += 1
+            continue
+        if 0xD0 <= marker <= 0xD8:
+            i += 2
+            continue
+        if marker in (0xD9, 0xDA):  # EOI / SOS: header segments are done
+            break
+        seg_len = (head[i + 2] << 8) | head[i + 3]
+        if seg_len < 2:
+            break
+        if marker == 0xE1:
+            payload = head[i + 4:i + 2 + seg_len]
+            if payload.startswith(b'Exif\x00\x00'):
+                found.add('exif')
+            elif payload.startswith(b'http://ns.adobe.com/xap/1.0/\x00'):
+                found.add('xmp')
+        i += 2 + seg_len
+    return found
 
 
 # --------------------------------------------------------------------------
@@ -743,17 +947,28 @@ def process(path: str, out_dir: str | None, nth: int, smallest: bool,
         if hasattr(os, 'posix_fadvise'):
             os.posix_fadvise(fd, best.off, best.len, os.POSIX_FADV_WILLNEED)
 
-        app1 = None
+        prefix_segments = b''
         if embed_exif and not to_stdout:
             try:
-                head = w.get(best.off, min(best.len, 12))
-                already_has_exif = (len(head) >= 12 and head[2:4] == b'\xff\xe1'
-                                     and head[6:12] == b'Exif\x00\x00')
-            except Exception:
-                already_has_exif = False
-            if not already_has_exif:
+                existing = _existing_app1_kinds(w, best.off, best.len)
                 tags = extract_exif_tags(w)
-                app1 = build_exif_app1(tags) if tags else None
+            except Exception:
+                existing, tags = set(), {}
+            if tags:
+                try:
+                    if 'exif' not in existing:
+                        exif_app1 = build_exif_app1(tags)
+                        if exif_app1:
+                            prefix_segments += exif_app1
+                except Exception:
+                    pass
+                try:
+                    if 'xmp' not in existing:
+                        xmp_app1 = build_xmp_app1(tags)
+                        if xmp_app1:
+                            prefix_segments += xmp_app1
+                except Exception:
+                    pass
 
         if to_stdout:
             written, src, rem = 0, best.off, best.len
@@ -768,10 +983,10 @@ def process(path: str, out_dir: str | None, nth: int, smallest: bool,
         else:
             stem = os.path.splitext(os.path.basename(path))[0]
             out = os.path.join(out_dir, stem + '.jpg')
-            if app1:
+            if prefix_segments:
                 soi = w.get(best.off, 2)
                 written = copy_out(fd, best.off + 2, best.len - 2, out,
-                                    prefix=soi + app1)
+                                    prefix=soi + prefix_segments)
             else:
                 written = copy_out(fd, best.off, best.len, out)
 

@@ -83,7 +83,7 @@ class ExporterApp:
         ).pack(anchor="w", padx=10, pady=(10, 6))
         tk.Checkbutton(
             step1,
-            text="Attach EXIF metadata (camera, exposure, GPS) to exported JPEGs",
+            text="Attach EXIF metadata to exported JPEGs",
             variable=self.embed_exif,
         ).pack(anchor="w", padx=10, pady=(0, 6))
         self.btn = tk.Button(
