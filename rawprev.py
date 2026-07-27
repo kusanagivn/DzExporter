@@ -277,6 +277,60 @@ def scan_cr3(w: Window) -> list:
     return cands
 
 
+def _stbl_sample(w: Window, start: int, end: int):
+    """First sample's (offset, size) from a sample table's stsz + stco/co64.
+
+    Canon stores the full-size JpgFromRaw as an ordinary QuickTime track
+    sample (not a PRVW/THMB box), addressed the standard ISO-BMFF way:
+    stsz gives the sample size, stco/co64 gives the chunk (byte) offset.
+    """
+    stsz_data = None
+    co_type, co_data = None, None
+    off = start
+    while off + 8 <= end:
+        try:
+            hdr = w.get(off, 8)
+        except Exception:
+            break
+        size = struct.unpack('>I', hdr[:4])[0]
+        typ = hdr[4:8]
+        body = off + 8
+        if size == 1:
+            size = struct.unpack('>Q', w.get(off + 8, 8))[0]
+            body = off + 16
+        elif size == 0:
+            size = end - off
+        if size < 8 or off + size > end:
+            break
+        blob = min(size - (body - off), 4096)
+        if typ == b'stsz':
+            stsz_data = w.get(body, blob)
+        elif typ in (b'co64', b'stco'):
+            co_type, co_data = typ, w.get(body, blob)
+        off += size
+
+    if not stsz_data or not co_data:
+        return None
+    try:
+        _, sample_size, sample_count = struct.unpack('>III', stsz_data[0:12])
+        if sample_count < 1:
+            return None
+        if sample_size == 0:
+            first_size = struct.unpack('>I', stsz_data[12:16])[0]
+        else:
+            first_size = sample_size
+        _, entry_count = struct.unpack('>II', co_data[0:8])
+        if entry_count < 1:
+            return None
+        if co_type == b'co64':
+            first_off = struct.unpack('>Q', co_data[8:16])[0]
+        else:
+            first_off = struct.unpack('>I', co_data[8:12])[0]
+        return first_off, first_size
+    except Exception:
+        return None
+
+
 def _bmff(w: Window, start: int, end: int, cands: list, depth: int):
     if depth > 5:
         return
@@ -307,12 +361,30 @@ def _bmff(w: Window, start: int, end: int, cands: list, depth: int):
                                       typ.decode()))
             except Exception:
                 pass
-        elif typ in (b'moov', b'uuid', b'trak', b'mdia', b'minf',
-                     b'stbl', b'CMT1'):
-            inner = body + 16 if typ == b'uuid' else body
-            _bmff(w, inner, off + size, cands, depth + 1)
         elif typ == b'stbl':
-            pass
+            sample = _stbl_sample(w, body, off + size)
+            if sample:
+                s_off, s_size = sample
+                if s_size >= MIN_BLOB and s_off + 3 <= w.size:
+                    try:
+                        if w.get(s_off, 3) == b'\xff\xd8\xff':
+                            cands.append(Cand(s_off, s_size, 'trak'))
+                    except Exception:
+                        pass
+        elif typ == b'uuid':
+            # Canon's CR3 "preview" uuid box has an extra 8-byte header
+            # (beyond the 16-byte UUID) before its nested PRVW box; a plain
+            # container uuid does not. Try both, keep whichever finds something.
+            for skip in (16, 24):
+                inner = body + skip
+                if inner + 8 > off + size:
+                    continue
+                before = len(cands)
+                _bmff(w, inner, off + size, cands, depth + 1)
+                if len(cands) > before:
+                    break
+        elif typ in (b'moov', b'trak', b'mdia', b'minf', b'CMT1'):
+            _bmff(w, body, off + size, cands, depth + 1)
         off += size
 
 
