@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""
+rawprev.py - Extract embedded JPEG previews (JpgFromRaw / PreviewImage)
+from RAW files.
+
+Concept
+(similar to cdown's jpgfromraw, but implemented in Python):
+
+  1. Read ONLY the required metadata section (about the first 64 KB
+     of the file) using os.pread().
+
+  2. Disable kernel readahead with posix_fadvise(..., POSIX_FADV_RANDOM)
+     to prevent the system from reading ahead into the RAW sensor data.
+     This is one of the main reasons ExifTool can be slower.
+
+  3. Copy the JPEG using os.copy_file_range(), allowing the copy to
+     happen inside the kernel with zero-copy I/O. The image data never
+     passes through Python user space.
+
+  4. Process files concurrently. The workload consists almost entirely
+     of system calls, which release the GIL, so threads scale well.
+
+Supported formats:
+CR2, CR3, NEF, ARW/SR2, DNG, ORF, RW2, RAF, PEF, and other
+TIFF-based RAW formats.
+
+Usage:
+
+    python3 rawprev.py /path/to/RAW /path/to/OUT -j 8
+    python3 rawprev.py image.CR3 --stdout > preview.jpg
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import struct
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+HDR_WINDOW = 128 * 1024          # default metadata read window
+MIN_BLOB = 8 * 1024              # only inspect tags with data larger than 8 KB
+CHUNK = 4 * 1024 * 1024          # chunk size for the fallback path
+
+TYPE_SIZE = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2,
+             9: 4, 10: 8, 11: 4, 12: 8, 13: 4, 16: 8, 17: 8, 18: 8}
+TYPE_FMT = {1: 'B', 2: 'B', 3: 'H', 4: 'I', 6: 'b', 7: 'B',
+            8: 'h', 9: 'i', 11: 'f', 12: 'd', 13: 'I', 16: 'Q', 17: 'q'}
+
+RAW_EXTS = {'.cr2', '.cr3', '.crw', '.nef', '.nrw', '.arw', '.srf', '.sr2',
+            '.dng', '.orf', '.rw2', '.raf', '.pef', '.raw', '.3fr', '.iiq',
+            '.rwl', '.mrw', '.x3f', '.tif', '.tiff'}
+
+
+# --------------------------------------------------------------------------
+# Read files using a sliding window: never mmap the entire file, no readahead
+# --------------------------------------------------------------------------
+class Window:
+    __slots__ = ('fd', 'size', 'base', 'buf')
+
+    def __init__(self, fd: int, size: int):
+        self.fd = fd
+        self.size = size
+        self.base = 0
+        self.buf = os.pread(fd, min(HDR_WINDOW, size), 0)
+
+    def get(self, off: int, n: int) -> bytes:
+        if off < 0 or n <= 0 or off + n > self.size:
+            raise ValueError('read outside file bounds')
+        rel = off - self.base
+        if rel >= 0 and rel + n <= len(self.buf):
+            return self.buf[rel:rel + n]
+        if n > HDR_WINDOW:                       # large request -> read directly
+            return os.pread(self.fd, n, off)
+        start = (off // 4096) * 4096             # align to the page boundary
+        length = min(HDR_WINDOW, self.size - start)
+        self.base = start
+        self.buf = os.pread(self.fd, length, start)
+        rel = off - start
+        return self.buf[rel:rel + n]
+
+
+# --------------------------------------------------------------------------
+# TIFF / EXIF IFD walker
+# --------------------------------------------------------------------------
+class Cand:
+    """A JPEG candidate: offset, length, and priority."""
+    __slots__ = ('off', 'len', 'src')
+
+    def __init__(self, off, length, src):
+        self.off, self.len, self.src = off, length, src
+
+    def __repr__(self):
+        return f'<{self.src} @{self.off} {self.len}B>'
+
+
+def _values(w: Window, base: int, e: str, typ: int, count: int,
+            raw4: bytes, limit: int = 16):
+    tsz = TYPE_SIZE.get(typ)
+    if not tsz or count <= 0:
+        return []
+    fmt = TYPE_FMT.get(typ)
+    if not fmt:
+        return []
+    total = tsz * count
+    if total <= 4:
+        data, n = raw4, count
+    else:
+        off = struct.unpack(e + 'I', raw4)[0] + base
+        n = min(count, limit)
+        if off + n * tsz > w.size:
+            return []
+        data = w.get(off, n * tsz)
+    n = min(n, len(data) // tsz)
+    if n <= 0:
+        return []
+    return list(struct.unpack_from(f'{e}{n}{fmt}', data, 0))
+
+
+def _blob_offset(e: str, typ: int, count: int, raw4: bytes):
+    """Absolute offset of tag data when it is stored outside the entry."""
+    tsz = TYPE_SIZE.get(typ, 0)
+    if tsz * count <= 4:
+        return None
+    return struct.unpack(e + 'I', raw4)[0]
+
+
+def walk_ifd(w: Window, e: str, base: int, ifd_off: int,
+             cands: list, seen: set, depth: int = 0, chain: bool = True):
+    """Walk an IFD (and its linked IFD chain), collecting JPEG candidates."""
+    if depth > 6:
+        return
+    while ifd_off:
+        abs_ifd = base + ifd_off
+        if abs_ifd in seen or abs_ifd + 2 > w.size:
+            return
+        seen.add(abs_ifd)
+        try:
+            n = struct.unpack(e + 'H', w.get(abs_ifd, 2))[0]
+        except Exception:
+            return
+        if n == 0 or n > 512 or abs_ifd + 2 + n * 12 + 4 > w.size:
+            return
+
+        tags = {}
+        subifds, makernote = [], None
+        for i in range(n):
+            try:
+                ent = w.get(abs_ifd + 2 + i * 12, 12)
+            except Exception:
+                break
+            tag, typ = struct.unpack_from(e + 'HH', ent, 0)
+            count = struct.unpack_from(e + 'I', ent, 4)[0]
+            raw4 = ent[8:12]
+
+            if tag in (0x0111, 0x0117, 0x0201, 0x0202, 0x0103,
+                       0x00FE, 0x0100, 0x0101, 0x0011, 0x8769):
+                tags[tag] = _values(w, base, e, typ, count, raw4)
+            elif tag == 0x014A:                      # SubIFDs
+                subifds = _values(w, base, e, typ, count, raw4, limit=8)
+            elif tag == 0x927C:                      # MakerNote
+                off = _blob_offset(e, typ, count, raw4)
+                if off is not None:
+                    makernote = (off + base, TYPE_SIZE.get(typ, 1) * count)
+            elif typ in (1, 7) and TYPE_SIZE.get(typ, 1) * count > MIN_BLOB:
+                # blob tag (for example, Panasonic 0x002E JpgFromRaw, Olympus, etc.)
+                off = _blob_offset(e, typ, count, raw4)
+                if off is not None:
+                    off += base
+                    if off + 3 <= w.size:
+                        try:
+                            if w.get(off, 3) == b'\xff\xd8\xff':
+                                cands.append(Cand(off, count, f'tag{tag:04X}'))
+                        except Exception:
+                            pass
+
+        # (a) StripOffsets + StripByteCounts with Compression = JPEG
+        comp = tags.get(0x0103, [None])[0]
+        so, sbc = tags.get(0x0111), tags.get(0x0117)
+        if so and sbc and comp in (6, 7, 99, None):
+            cands.append(Cand(base + so[0], sbc[0], 'strip'))
+
+        # (b) JPEGInterchangeFormat (thumbnail / PreviewImage / JpgFromRaw)
+        jif, jifl = tags.get(0x0201), tags.get(0x0202)
+        if jif and jifl and jifl[0] > 0:
+            cands.append(Cand(base + jif[0], jifl[0], 'jif'))
+
+        # (c) EXIF IFD (may contain a preview)
+        exif = tags.get(0x8769)
+        if exif:
+            walk_ifd(w, e, base, exif[0], cands, seen, depth + 1, chain=False)
+
+        for s in subifds:
+            walk_ifd(w, e, base, s, cands, seen, depth + 1, chain=False)
+
+        if makernote:
+            walk_makernote(w, e, makernote[0], makernote[1],
+                           cands, seen, depth + 1)
+
+        if not chain:
+            return
+        try:
+            nxt = struct.unpack(e + 'I', w.get(abs_ifd + 2 + n * 12, 4))[0]
+        except Exception:
+            return
+        if nxt == 0 or nxt == ifd_off:
+            return
+        ifd_off = nxt
+
+
+def walk_makernote(w: Window, e: str, off: int, size: int,
+                   cands: list, seen: set, depth: int):
+    """Canon/Sony: flat IFD with file-relative offsets. Nikon: nested TIFF."""
+    if depth > 6 or off + 16 > w.size:
+        return
+    try:
+        head = w.get(off, 16)
+    except Exception:
+        return
+
+    if head[:6] == b'Nikon\x00':
+        tiff = off + 10
+        if tiff + 8 > w.size:
+            return
+        bo = w.get(tiff, 2)
+        ne = '<' if bo == b'II' else '>'
+        first = struct.unpack(ne + 'I', w.get(tiff + 4, 4))[0]
+        nc: list = []
+        walk_ifd(w, ne, tiff, first, nc, seen, depth + 1, chain=False)
+        cands.extend(nc)
+        # Nikon tag 0x0011 -> offset to the preview IFD (relative to TIFF)
+        return
+
+    # Canon / Sony / Pentax / Olympus: flat IFD with file-relative offsets.
+    # Some manufacturers insert a header before the IFD ("SONY DSC \0\0\0", "OLYMP\0",
+    # "AOC\0", "Panasonic\0\0\0", etc.), so try several plausible positions.
+    for skip in (0, 8, 10, 12, 14, 16):
+        pos = off + skip
+        if pos + 6 > w.size:
+            break
+        try:
+            n = struct.unpack(e + 'H', w.get(pos, 2))[0]
+        except Exception:
+            continue
+        if 0 < n <= 300 and pos + 2 + n * 12 + 4 <= w.size:
+            before = len(cands)
+            walk_ifd(w, e, 0, pos, cands, seen, depth + 1, chain=False)
+            if len(cands) > before or skip == 0:
+                return
+
+
+def scan_tiff(w: Window) -> list:
+    head = w.get(0, 16)
+    bo = head[:2]
+    if bo == b'II':
+        e = '<'
+    elif bo == b'MM':
+        e = '>'
+    else:
+        return []
+    magic = struct.unpack(e + 'H', head[2:4])[0]
+    if magic not in (42, 0x4F52, 0x5352, 0x0055, 43):
+        return []
+    first = struct.unpack(e + 'I', head[4:8])[0]
+    cands: list = []
+    walk_ifd(w, e, 0, first, cands, set())
+    return cands
+
+
+# --------------------------------------------------------------------------
+# Canon CR3 (ISO BMFF)
+# --------------------------------------------------------------------------
+def scan_cr3(w: Window) -> list:
+    cands: list = []
+    _bmff(w, 0, w.size, cands, 0)
+    return cands
+
+
+def _bmff(w: Window, start: int, end: int, cands: list, depth: int):
+    if depth > 5:
+        return
+    off = start
+    while off + 8 <= end:
+        try:
+            hdr = w.get(off, 8)
+        except Exception:
+            return
+        size = struct.unpack('>I', hdr[:4])[0]
+        typ = hdr[4:8]
+        body = off + 8
+        if size == 1:
+            size = struct.unpack('>Q', w.get(off + 8, 8))[0]
+            body = off + 16
+        elif size == 0:
+            size = end - off
+        if size < 8 or off + size > end:
+            return
+
+        if typ == b'PRVW' or typ == b'THMB':
+            blob = min(size - (body - off), 1024)
+            try:
+                data = w.get(body, blob)
+                p = data.find(b'\xff\xd8\xff')
+                if p >= 0:
+                    cands.append(Cand(body + p, off + size - (body + p),
+                                      typ.decode()))
+            except Exception:
+                pass
+        elif typ in (b'moov', b'uuid', b'trak', b'mdia', b'minf',
+                     b'stbl', b'CMT1'):
+            inner = body + 16 if typ == b'uuid' else body
+            _bmff(w, inner, off + size, cands, depth + 1)
+        elif typ == b'stbl':
+            pass
+        off += size
+
+
+# --------------------------------------------------------------------------
+# Fujifilm RAF: the header contains the offset/length of the full-size JPEG
+# --------------------------------------------------------------------------
+def scan_raf(w: Window) -> list:
+    h = w.get(0, 96)
+    off, length = struct.unpack('>II', h[84:92])
+    if 0 < length and off + length <= w.size:
+        return [Cand(off, length, 'raf')]
+    return []
+
+
+# --------------------------------------------------------------------------
+# Select + write output
+# --------------------------------------------------------------------------
+def valid_cands(w: Window, cands: list) -> list:
+    """Remove duplicates, validate SOI, and return a descending-size list."""
+    ok, seen = [], set()
+    for c in cands:
+        if c.len < 1024 or c.off < 0 or c.off + c.len > w.size:
+            continue
+        if c.off in seen:
+            continue
+        try:
+            if w.get(c.off, 3) != b'\xff\xd8\xff':
+                continue
+        except Exception:
+            continue
+        seen.add(c.off)
+        ok.append(c)
+    ok.sort(key=lambda c: c.len, reverse=True)
+    return ok
+
+
+def pick(w: Window, cands: list, nth: int = 1, smallest: bool = False):
+    """nth=1 -> largest image (JpgFromRaw/PreviewImage). smallest -> thumbnail."""
+    ok = valid_cands(w, cands)
+    if not ok:
+        return None
+    if smallest:
+        return ok[-1]
+    return ok[min(nth, len(ok)) - 1]
+
+
+def copy_out(fd_in: int, off: int, length: int, out_path: str) -> int:
+    fd_out = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        remaining, src = length, off
+        if hasattr(os, 'copy_file_range'):
+            while remaining > 0:
+                try:
+                    n = os.copy_file_range(fd_in, fd_out, remaining,
+                                           offset_src=src)
+                except OSError:
+                    break
+                if n == 0:
+                    break
+                src += n
+                remaining -= n
+        while remaining > 0:                      # fallback / remaining data
+            buf = os.pread(fd_in, min(CHUNK, remaining), src)
+            if not buf:
+                break
+            os.write(fd_out, buf)
+            src += len(buf)
+            remaining -= len(buf)
+        return length - remaining
+    finally:
+        os.close(fd_out)
+
+
+def process(path: str, out_dir: str | None, nth: int, smallest: bool,
+            to_stdout: bool, listing: bool = False):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        size = os.fstat(fd).st_size
+        if size < 1024:
+            return path, None, 'file is too small'
+        # DISABLE readahead: essential to avoid reading into RAW sensor data
+        if hasattr(os, 'posix_fadvise'):
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
+
+        w = Window(fd, size)
+        magic = w.get(0, 12)
+        if magic[4:8] == b'ftyp':
+            cands = scan_cr3(w)
+        elif magic[:4] == b'FUJI':
+            cands = scan_raf(w)
+        else:
+            cands = scan_tiff(w)
+        if not cands:
+            return path, None, 'no embedded JPEG found'
+
+        if listing:
+            print(f'== {os.path.basename(path)}')
+            for i, c in enumerate(valid_cands(w, cands), 1):
+                print(f'   #{i} {c.src:>10}  offset={c.off:<12} '
+                      f'{c.len/1024:.0f} KiB')
+            return path, 0, None
+
+        best = pick(w, cands, nth, smallest)
+        if best is None:
+            return path, None, 'invalid candidate'
+
+        if hasattr(os, 'posix_fadvise'):
+            os.posix_fadvise(fd, best.off, best.len, os.POSIX_FADV_WILLNEED)
+
+        if to_stdout:
+            written, src, rem = 0, best.off, best.len
+            while rem > 0:
+                buf = os.pread(fd, min(CHUNK, rem), src)
+                if not buf:
+                    break
+                sys.stdout.buffer.write(buf)
+                src += len(buf)
+                rem -= len(buf)
+                written += len(buf)
+        else:
+            stem = os.path.splitext(os.path.basename(path))[0]
+            out = os.path.join(out_dir, stem + '.jpg')
+            written = copy_out(fd, best.off, best.len, out)
+
+        if hasattr(os, 'posix_fadvise'):
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        return path, written, None
+    except Exception as ex:
+        return path, None, f'{type(ex).__name__}: {ex}'
+    finally:
+        os.close(fd)
+
+
+def collect(root: str, exts: set, recursive: bool):
+    if os.path.isfile(root):
+        yield root
+        return
+    if recursive:
+        for dirpath, _, files in os.walk(root):
+            for f in sorted(files):
+                if os.path.splitext(f)[1].lower() in exts:
+                    yield os.path.join(dirpath, f)
+    else:
+        for f in sorted(os.listdir(root)):
+            p = os.path.join(root, f)
+            if os.path.isfile(p) and os.path.splitext(f)[1].lower() in exts:
+                yield p
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description='Extract embedded JPEGs from RAW files, many times faster than ExifTool.')
+    ap.add_argument('input', help='RAW file or directory')
+    ap.add_argument('output', nargs='?', help='output directory')
+    ap.add_argument('-j', '--jobs', type=int, default=min(16, (os.cpu_count() or 4) * 2),
+                    help='number of threads (SD card: 4-8, NVMe: 16-32)')
+    ap.add_argument('-e', '--ext', default=None,
+                    help='comma-separated file extensions, e.g. cr3,arw,nef')
+    ap.add_argument('-r', '--recursive', action='store_true')
+    ap.add_argument('-n', '--nth', type=int, default=1,
+                    help='extract the Nth largest image (1 = largest, default)')
+    ap.add_argument('--smallest', '--preview', dest='smallest',
+                    action='store_true', help='extract the smallest thumbnail')
+    ap.add_argument('--list', dest='listing', action='store_true',
+                    help='only list embedded JPEGs found; do not write files')
+    ap.add_argument('--stdout', action='store_true',
+                    help='write to stdout (single file only)')
+    ap.add_argument('-q', '--quiet', action='store_true')
+    args = ap.parse_args()
+
+    exts = RAW_EXTS
+    if args.ext:
+        exts = {'.' + x.strip().lstrip('.').lower() for x in args.ext.split(',')}
+
+    if not args.stdout and not args.listing:
+        if not args.output:
+            ap.error('an output directory is required (or use --stdout)')
+        os.makedirs(args.output, exist_ok=True)
+
+    files = list(collect(args.input, exts, args.recursive))
+    if not files:
+        print('No RAW files found.', file=sys.stderr)
+        return 1
+
+    t0 = time.monotonic()
+    total = ok = fail = 0
+
+    if args.stdout:
+        _, n, err = process(files[0], None, args.nth, args.smallest, True)
+        if err:
+            print(f'ERROR {files[0]}: {err}', file=sys.stderr)
+            return 1
+        return 0
+
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for path, n, err in pool.map(
+                lambda p: process(p, args.output, args.nth, args.smallest,
+                                  False, args.listing),
+                files):
+            if err:
+                fail += 1
+                print(f'ERROR {os.path.basename(path)}: {err}', file=sys.stderr)
+            else:
+                ok += 1
+                total += n or 0
+                if not args.quiet:
+                    print(f'{os.path.basename(path)} -> {(n or 0)/1e6:.1f} MB')
+
+    dt = time.monotonic() - t0
+    print(f'\n{ok} OK, {fail} errors, {total/2**20:.0f} MiB in {dt:.2f}s '
+          f'({total/2**20/max(dt, 1e-9):.0f} MiB/s, '
+          f'{ok/max(dt, 1e-9):.0f} file/s)', file=sys.stderr)
+    return 0 if fail == 0 else 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -4,12 +4,15 @@ import shutil
 import subprocess
 import threading
 import queue
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import time
 from PIL import Image
+
+import rawprev
 
 RAW_EXTENSIONS = {
     ".arw", ".cr2", ".cr3", ".nef", ".raf",
@@ -221,21 +224,12 @@ class ExporterApp:
                 names.add(path.stem.casefold())
         return names
 
-    def extract(self, raw_file, out_file):
-        exiftool = self.get_exiftool()
-        if not exiftool:
-            raise FileNotFoundError(
-                "Exiftool not found. Pls install exiftool or put it at /usr/local/bin/exiftool."
-            )
-
-        for tag in ("-JpgFromRaw", "-PreviewImage"):
-            cmd = [exiftool, "-b", tag, str(raw_file)]
-            result = subprocess.run(cmd, capture_output=True)
-            if result.returncode == 0 and result.stdout:
-                with open(out_file, "wb") as f:
-                    f.write(result.stdout)
-                return True
-        return False
+    def extract(self, raw_file, out_folder):
+        """Extract the embedded preview JPEG via rawprev (no exiftool needed):
+        direct pread() of the metadata section + kernel-side copy_file_range(),
+        far faster than shelling out to exiftool per file."""
+        _, written, error = rawprev.process(str(raw_file), str(out_folder), 1, False, False)
+        return written, error
 
     def export(self, input_dir, output_dir):
         self.root.after(0, lambda: self.btn.config(state="disabled"))
@@ -267,22 +261,27 @@ class ExporterApp:
             ok = 0
             fail = 0
 
-            for index, raw in enumerate(files, start=1):
-                rel = raw.relative_to(src)
-                out_folder = dst / rel.parent
-                out_folder.mkdir(parents=True, exist_ok=True)
-                out_file = out_folder / (raw.stem + ".jpg")
-
+            def process_one(raw):
                 try:
-                    if self.extract(raw, out_file):
+                    rel = raw.relative_to(src)
+                    out_folder = dst / rel.parent
+                    out_folder.mkdir(parents=True, exist_ok=True)
+                    written, error = self.extract(raw, out_folder)
+                    return raw, written, error
+                except Exception as error:
+                    return raw, None, str(error)
+
+            jobs = min(16, (os.cpu_count() or 4) * 2)
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                for index, (raw, written, error) in enumerate(
+                    pool.map(process_one, files), start=1
+                ):
+                    if error:
+                        fail += 1
+                        self.write(f"[{index}/{len(files)}] FAIL {raw.name}: {error}")
+                    else:
                         ok += 1
                         self.write(f"[{index}/{len(files)}] OK   {raw.name}")
-                    else:
-                        fail += 1
-                        self.write(f"[{index}/{len(files)}] FAIL {raw.name}")
-                except Exception as error:
-                    fail += 1
-                    self.write(f"[{index}] ERROR {raw.name} : {error}")
 
             total_time = time.time() - start_time
             self.write("")
