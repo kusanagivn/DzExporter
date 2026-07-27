@@ -100,6 +100,18 @@ def _values(w: Window, base: int, e: str, typ: int, count: int,
     tsz = TYPE_SIZE.get(typ)
     if not tsz or count <= 0:
         return []
+    if typ in (5, 10):  # RATIONAL / SRATIONAL: pairs of (u)int32, never inline
+        off = struct.unpack(e + 'I', raw4)[0] + base
+        n = min(count, limit)
+        if off + n * tsz > w.size:
+            return []
+        data = w.get(off, n * tsz)
+        n = min(n, len(data) // tsz)
+        if n <= 0:
+            return []
+        sub_fmt = 'I' if typ == 5 else 'i'
+        flat = struct.unpack_from(f'{e}{n * 2}{sub_fmt}', data, 0)
+        return [(flat[i], flat[i + 1]) for i in range(0, len(flat), 2)]
     fmt = TYPE_FMT.get(typ)
     if not fmt:
         return []
@@ -116,6 +128,17 @@ def _values(w: Window, base: int, e: str, typ: int, count: int,
     if n <= 0:
         return []
     return list(struct.unpack_from(f'{e}{n}{fmt}', data, 0))
+
+
+def _ascii(w: Window, base: int, e: str, count: int, raw4: bytes) -> str:
+    if count <= 4:
+        data = raw4[:count]
+    else:
+        off = struct.unpack(e + 'I', raw4)[0] + base
+        if off < 0 or off + count > w.size:
+            return ''
+        data = w.get(off, count)
+    return data.split(b'\x00', 1)[0].decode('ascii', 'replace').strip()
 
 
 def _blob_offset(e: str, typ: int, count: int, raw4: bytes):
@@ -304,7 +327,8 @@ def walk_makernote(w: Window, e: str, off: int, size: int,
                 return
 
 
-def scan_tiff(w: Window) -> list:
+def _tiff_header(w: Window):
+    """(byte-order char, IFD0 offset) for a TIFF-based RAW, or None."""
     head = w.get(0, 16)
     bo = head[:2]
     if bo == b'II':
@@ -312,14 +336,145 @@ def scan_tiff(w: Window) -> list:
     elif bo == b'MM':
         e = '>'
     else:
-        return []
+        return None
     magic = struct.unpack(e + 'H', head[2:4])[0]
     if magic not in (42, 0x4F52, 0x5352, 0x0055, 43):
-        return []
+        return None
     first = struct.unpack(e + 'I', head[4:8])[0]
+    return e, first
+
+
+def scan_tiff(w: Window) -> list:
+    hdr = _tiff_header(w)
+    if hdr is None:
+        return []
+    e, first = hdr
     cands: list = []
     walk_ifd(w, e, 0, first, cands, set())
     return cands
+
+
+# --------------------------------------------------------------------------
+# EXIF extraction (Make/Model/exposure/GPS) for embedding into the output
+# --------------------------------------------------------------------------
+def _read_ifd_tags(w: Window, e: str, base: int, ifd_off: int, wanted: dict):
+    """Read specific tags from a flat IFD. `wanted` maps tag_id -> name.
+
+    Returns {name: value}: ASCII decoded to str, single-count values
+    unwrapped, RATIONAL as (numerator, denominator) tuple(s).
+    """
+    try:
+        n = struct.unpack(e + 'H', w.get(ifd_off, 2))[0]
+    except Exception:
+        return {}
+    if n <= 0 or n > 400:
+        return {}
+    out = {}
+    for i in range(n):
+        try:
+            ent = w.get(ifd_off + 2 + i * 12, 12)
+        except Exception:
+            break
+        tag, typ = struct.unpack_from(e + 'HH', ent, 0)
+        if tag not in wanted:
+            continue
+        count = struct.unpack_from(e + 'I', ent, 4)[0]
+        raw4 = ent[8:12]
+        name = wanted[tag]
+        try:
+            if typ == 2:
+                val = _ascii(w, base, e, count, raw4)
+                if val:
+                    out[name] = val
+            else:
+                vals = _values(w, base, e, typ, count, raw4)
+                if vals:
+                    out[name] = vals[0] if count == 1 else vals
+        except Exception:
+            continue
+    return out
+
+
+_IFD0_TAGS = {0x010F: 'Make', 0x0110: 'Model', 0x0112: 'Orientation',
+              0x0132: 'DateTime', 0x8769: 'ExifIFD', 0x8825: 'GPSIFD'}
+_EXIF_TAGS = {0x9003: 'DateTimeOriginal', 0x829A: 'ExposureTime',
+              0x829D: 'FNumber', 0x8827: 'ISOSpeedRatings',
+              0x920A: 'FocalLength', 0xA434: 'LensModel'}
+_GPS_TAGS = {0x0001: 'GPSLatitudeRef', 0x0002: 'GPSLatitude',
+             0x0003: 'GPSLongitudeRef', 0x0004: 'GPSLongitude',
+             0x0005: 'GPSAltitudeRef', 0x0006: 'GPSAltitude'}
+
+
+def extract_exif_tags(w: Window) -> dict:
+    """Common EXIF tags (Make/Model/exposure/date/GPS) from a TIFF-based
+    RAW's own IFD0 -> ExifIFD -> GPSIFD chain. Empty dict if unsupported
+    (e.g. CR3/RAF, which don't use this container structure)."""
+    hdr = _tiff_header(w)
+    if hdr is None:
+        return {}
+    e, ifd0_off = hdr
+    tags = _read_ifd_tags(w, e, 0, ifd0_off, _IFD0_TAGS)
+    result = {k: v for k, v in tags.items() if k not in ('ExifIFD', 'GPSIFD')}
+    exif_off = tags.get('ExifIFD')
+    if isinstance(exif_off, int):
+        result.update(_read_ifd_tags(w, e, 0, exif_off, _EXIF_TAGS))
+    gps_off = tags.get('GPSIFD')
+    if isinstance(gps_off, int):
+        gps = _read_ifd_tags(w, e, 0, gps_off, _GPS_TAGS)
+        if gps:
+            result['GPS'] = gps
+    return result
+
+
+def _as_rational(val):
+    from PIL.TiffImagePlugin import IFDRational
+    if isinstance(val, tuple) and len(val) == 2:
+        return IFDRational(*val)
+    if isinstance(val, list):
+        return tuple(_as_rational(v) for v in val)
+    return val
+
+
+def build_exif_app1(tags: dict):
+    """Serialize `tags` (from extract_exif_tags) into a ready-to-splice
+    JPEG APP1 segment (b'\\xff\\xe1' + length + b'Exif\\x00\\x00' + TIFF),
+    using Pillow's Exif serializer. None if there's nothing to embed."""
+    if not tags:
+        return None
+    from PIL import Image
+
+    exif = Image.Exif()
+    for name, tag_id in (('Make', 0x010F), ('Model', 0x0110),
+                          ('Orientation', 0x0112), ('DateTime', 0x0132)):
+        if name in tags:
+            exif[tag_id] = tags[name]
+
+    exif_ifd = None
+    rational_exif = {'ExposureTime', 'FNumber', 'FocalLength'}
+    for name, tag_id in (('DateTimeOriginal', 0x9003), ('ExposureTime', 0x829A),
+                          ('FNumber', 0x829D), ('ISOSpeedRatings', 0x8827),
+                          ('FocalLength', 0x920A), ('LensModel', 0xA434)):
+        if name not in tags:
+            continue
+        if exif_ifd is None:
+            exif_ifd = exif.get_ifd(0x8769)
+        val = tags[name]
+        exif_ifd[tag_id] = _as_rational(val) if name in rational_exif else val
+
+    gps = tags.get('GPS')
+    if gps:
+        gps_ifd = exif.get_ifd(0x8825)
+        rational_gps = {'GPSLatitude', 'GPSLongitude', 'GPSAltitude'}
+        for tag_id, name in _GPS_TAGS.items():
+            if name not in gps:
+                continue
+            val = gps[name]
+            gps_ifd[tag_id] = _as_rational(val) if name in rational_gps else val
+
+    blob = exif.tobytes()
+    if not blob:
+        return None
+    return b'\xff\xe1' + struct.pack('>H', len(blob) + 2) + blob
 
 
 # --------------------------------------------------------------------------
@@ -523,9 +678,11 @@ def pick(w: Window, cands: list, nth: int = 1, smallest: bool = False):
     return ok[min(nth, len(ok)) - 1]
 
 
-def copy_out(fd_in: int, off: int, length: int, out_path: str) -> int:
+def copy_out(fd_in: int, off: int, length: int, out_path: str,
+             prefix: bytes = b'') -> int:
     fd_out = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     try:
+        written_prefix = os.write(fd_out, prefix) if prefix else 0
         remaining, src = length, off
         if hasattr(os, 'copy_file_range'):
             while remaining > 0:
@@ -545,13 +702,13 @@ def copy_out(fd_in: int, off: int, length: int, out_path: str) -> int:
             os.write(fd_out, buf)
             src += len(buf)
             remaining -= len(buf)
-        return length - remaining
+        return written_prefix + (length - remaining)
     finally:
         os.close(fd_out)
 
 
 def process(path: str, out_dir: str | None, nth: int, smallest: bool,
-            to_stdout: bool, listing: bool = False):
+            to_stdout: bool, listing: bool = False, embed_exif: bool = False):
     fd = os.open(path, os.O_RDONLY)
     try:
         size = os.fstat(fd).st_size
@@ -586,6 +743,18 @@ def process(path: str, out_dir: str | None, nth: int, smallest: bool,
         if hasattr(os, 'posix_fadvise'):
             os.posix_fadvise(fd, best.off, best.len, os.POSIX_FADV_WILLNEED)
 
+        app1 = None
+        if embed_exif and not to_stdout:
+            try:
+                head = w.get(best.off, min(best.len, 12))
+                already_has_exif = (len(head) >= 12 and head[2:4] == b'\xff\xe1'
+                                     and head[6:12] == b'Exif\x00\x00')
+            except Exception:
+                already_has_exif = False
+            if not already_has_exif:
+                tags = extract_exif_tags(w)
+                app1 = build_exif_app1(tags) if tags else None
+
         if to_stdout:
             written, src, rem = 0, best.off, best.len
             while rem > 0:
@@ -599,7 +768,12 @@ def process(path: str, out_dir: str | None, nth: int, smallest: bool,
         else:
             stem = os.path.splitext(os.path.basename(path))[0]
             out = os.path.join(out_dir, stem + '.jpg')
-            written = copy_out(fd, best.off, best.len, out)
+            if app1:
+                soi = w.get(best.off, 2)
+                written = copy_out(fd, best.off + 2, best.len - 2, out,
+                                    prefix=soi + app1)
+            else:
+                written = copy_out(fd, best.off, best.len, out)
 
         if hasattr(os, 'posix_fadvise'):
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
@@ -644,6 +818,10 @@ def main():
                     help='only list embedded JPEGs found; do not write files')
     ap.add_argument('--stdout', action='store_true',
                     help='write to stdout (single file only)')
+    ap.add_argument('--exif', action='store_true',
+                    help='embed Make/Model/exposure/date/GPS EXIF from the '
+                         'source RAW (TIFF-based formats only: NEF/ARW/DNG/'
+                         'ORF/RW2/PEF/CR2, not CR3/RAF)')
     ap.add_argument('-q', '--quiet', action='store_true')
     args = ap.parse_args()
 
@@ -674,7 +852,7 @@ def main():
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for path, n, err in pool.map(
                 lambda p: process(p, args.output, args.nth, args.smallest,
-                                  False, args.listing),
+                                  False, args.listing, args.exif),
                 files):
             if err:
                 fail += 1

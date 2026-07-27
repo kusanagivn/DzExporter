@@ -39,6 +39,7 @@ class ExporterApp:
 
         self.input_dir = tk.StringVar()
         self.output_dir = tk.StringVar()
+        self.embed_exif = tk.BooleanVar(value=True)
         self.log_queue = queue.Queue()
 
         self.build_ui()
@@ -80,6 +81,11 @@ class ExporterApp:
             wraplength=700,
             justify="left",
         ).pack(anchor="w", padx=10, pady=(10, 6))
+        tk.Checkbutton(
+            step1,
+            text="Attach EXIF metadata (camera, exposure, GPS) to exported JPEGs",
+            variable=self.embed_exif,
+        ).pack(anchor="w", padx=10, pady=(0, 6))
         self.btn = tk.Button(
             step1,
             text="Export Embedded JPEG",
@@ -184,10 +190,11 @@ class ExporterApp:
     def start(self):
         input_dir = self.input_dir.get().strip()
         output_dir = self.output_dir.get().strip()
+        embed_exif = self.embed_exif.get()
         self.write("Starting export...")
         threading.Thread(
             target=self.export,
-            args=(input_dir, output_dir),
+            args=(input_dir, output_dir, embed_exif),
             daemon=True,
         ).start()
 
@@ -224,14 +231,16 @@ class ExporterApp:
                 names.add(path.stem.casefold())
         return names
 
-    def extract(self, raw_file, out_folder):
+    def extract(self, raw_file, out_folder, embed_exif=False):
         """Extract the embedded preview JPEG via rawprev (no exiftool needed):
         direct pread() of the metadata section + kernel-side copy_file_range(),
         far faster than shelling out to exiftool per file."""
-        _, written, error = rawprev.process(str(raw_file), str(out_folder), 1, False, False)
+        _, written, error = rawprev.process(
+            str(raw_file), str(out_folder), 1, False, False, embed_exif=embed_exif
+        )
         return written, error
 
-    def export(self, input_dir, output_dir):
+    def export(self, input_dir, output_dir, embed_exif=False):
         self.root.after(0, lambda: self.btn.config(state="disabled"))
 
         start_time = time.time()
@@ -266,7 +275,7 @@ class ExporterApp:
                     rel = raw.relative_to(src)
                     out_folder = dst / rel.parent
                     out_folder.mkdir(parents=True, exist_ok=True)
-                    written, error = self.extract(raw, out_folder)
+                    written, error = self.extract(raw, out_folder, embed_exif)
                     return raw, written, error
                 except Exception as error:
                     return raw, None, str(error)
