@@ -208,10 +208,10 @@ class ExporterApp:
         """Extract the embedded preview JPEG via rawprev (no exiftool needed):
         direct pread() of the metadata section + kernel-side copy_file_range(),
         far faster than shelling out to exiftool per file."""
-        _, written, error = rawprev.process(
+        _, written, error, exif_status = rawprev.process(
             str(raw_file), str(out_folder), 1, False, False, embed_exif=embed_exif
         )
-        return written, error
+        return written, error, exif_status
 
     def export(self, input_dir, output_dir, embed_exif=False):
         self.root.after(0, lambda: self.btn.config(state="disabled"))
@@ -243,19 +243,25 @@ class ExporterApp:
             ok = 0
             fail = 0
 
+            EXIF_STATUS_LABEL = {
+                "attached": "EXIF attached",
+                "already_present": "EXIF already present",
+                "unavailable": "EXIF unavailable",
+            }
+
             def process_one(raw):
                 try:
                     rel = raw.relative_to(src)
                     out_folder = dst / rel.parent
                     out_folder.mkdir(parents=True, exist_ok=True)
-                    written, error = self.extract(raw, out_folder, embed_exif)
-                    return raw, written, error
+                    written, error, exif_status = self.extract(raw, out_folder, embed_exif)
+                    return raw, written, error, exif_status
                 except Exception as error:
-                    return raw, None, str(error)
+                    return raw, None, str(error), None
 
             jobs = min(16, (os.cpu_count() or 4) * 2)
             with ThreadPoolExecutor(max_workers=jobs) as pool:
-                for index, (raw, written, error) in enumerate(
+                for index, (raw, written, error, exif_status) in enumerate(
                     pool.map(process_one, files), start=1
                 ):
                     if error:
@@ -263,7 +269,11 @@ class ExporterApp:
                         self.write(f"[{index}/{len(files)}] FAIL {raw.name}: {error}")
                     else:
                         ok += 1
-                        self.write(f"[{index}/{len(files)}] OK   {raw.name}")
+                        suffix = ""
+                        if embed_exif:
+                            label = EXIF_STATUS_LABEL.get(exif_status, "EXIF unavailable")
+                            suffix = f" ({label})"
+                        self.write(f"[{index}/{len(files)}] OK   {raw.name}{suffix}")
 
             total_time = time.time() - start_time
             self.write("")

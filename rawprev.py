@@ -1057,11 +1057,22 @@ def copy_out(fd_in: int, off: int, length: int, out_path: str,
 
 def process(path: str, out_dir: str | None, nth: int, smallest: bool,
             to_stdout: bool, listing: bool = False, embed_exif: bool = False):
+    """Returns (path, written_bytes_or_None, error_or_None, exif_status).
+
+    exif_status is None unless embed_exif was requested for a file
+    write, in which case it's one of:
+      'attached'        -- new EXIF and/or XMP metadata was embedded
+      'already_present'  -- the source stream already carried it (kept
+                             as-is, nothing duplicated)
+      'unavailable'      -- embed_exif was on but no usable tags were
+                             found (e.g. CR3/RAF gaps) or building the
+                             segment failed
+    """
     fd = os.open(path, os.O_RDONLY)
     try:
         size = os.fstat(fd).st_size
         if size < 1024:
-            return path, None, 'file is too small'
+            return path, None, 'file is too small', None
         # DISABLE readahead: essential to avoid reading into RAW sensor data
         if hasattr(os, 'posix_fadvise'):
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
@@ -1075,44 +1086,65 @@ def process(path: str, out_dir: str | None, nth: int, smallest: bool,
         else:
             cands = scan_tiff(w)
         if not cands:
-            return path, None, 'no embedded JPEG found'
+            return path, None, 'no embedded JPEG found', None
 
         if listing:
             print(f'== {os.path.basename(path)}')
             for i, c in enumerate(valid_cands(w, cands), 1):
                 print(f'   #{i} {c.src:>10}  offset={c.off:<12} '
                       f'{c.len/1024:.0f} KiB')
-            return path, 0, None
+            return path, 0, None, None
 
         best = pick(w, cands, nth, smallest)
         if best is None:
-            return path, None, 'invalid candidate'
+            return path, None, 'invalid candidate', None
 
         if hasattr(os, 'posix_fadvise'):
             os.posix_fadvise(fd, best.off, best.len, os.POSIX_FADV_WILLNEED)
 
         prefix_segments = b''
+        exif_status = None
         if embed_exif and not to_stdout:
             try:
                 existing = _existing_app1_kinds(w, best.off, best.len)
-                tags = extract_exif_tags(w)
             except Exception:
-                existing, tags = set(), {}
-            if tags:
+                existing = set()
+            # Check what the source stream already carries independently of
+            # whether we can extract new tags -- e.g. RAF's embedded preview
+            # often already has its own EXIF even though extract_exif_tags()
+            # doesn't support RAF's container, so it must still count as
+            # "already_present" rather than "unavailable".
+            already_exif = 'exif' in existing
+            already_xmp = 'xmp' in existing
+            added_exif = added_xmp = False
+            if not (already_exif and already_xmp):
                 try:
-                    if 'exif' not in existing:
-                        exif_app1 = build_exif_app1(tags)
-                        if exif_app1:
-                            prefix_segments += exif_app1
+                    tags = extract_exif_tags(w)
                 except Exception:
-                    pass
-                try:
-                    if 'xmp' not in existing:
-                        xmp_app1 = build_xmp_app1(tags)
-                        if xmp_app1:
-                            prefix_segments += xmp_app1
-                except Exception:
-                    pass
+                    tags = {}
+                if tags:
+                    if not already_exif:
+                        try:
+                            exif_app1 = build_exif_app1(tags)
+                            if exif_app1:
+                                prefix_segments += exif_app1
+                                added_exif = True
+                        except Exception:
+                            pass
+                    if not already_xmp:
+                        try:
+                            xmp_app1 = build_xmp_app1(tags)
+                            if xmp_app1:
+                                prefix_segments += xmp_app1
+                                added_xmp = True
+                        except Exception:
+                            pass
+            if added_exif or added_xmp:
+                exif_status = 'attached'
+            elif already_exif or already_xmp:
+                exif_status = 'already_present'
+            else:
+                exif_status = 'unavailable'
 
         if to_stdout:
             written, src, rem = 0, best.off, best.len
@@ -1136,9 +1168,9 @@ def process(path: str, out_dir: str | None, nth: int, smallest: bool,
 
         if hasattr(os, 'posix_fadvise'):
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-        return path, written, None
+        return path, written, None, exif_status
     except Exception as ex:
-        return path, None, f'{type(ex).__name__}: {ex}'
+        return path, None, f'{type(ex).__name__}: {ex}', None
     finally:
         os.close(fd)
 
@@ -1202,14 +1234,14 @@ def main():
     total = ok = fail = 0
 
     if args.stdout:
-        _, n, err = process(files[0], None, args.nth, args.smallest, True)
+        _, n, err, _exif_status = process(files[0], None, args.nth, args.smallest, True)
         if err:
             print(f'ERROR {files[0]}: {err}', file=sys.stderr)
             return 1
         return 0
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        for path, n, err in pool.map(
+        for path, n, err, exif_status in pool.map(
                 lambda p: process(p, args.output, args.nth, args.smallest,
                                   False, args.listing, args.exif),
                 files):
@@ -1220,7 +1252,8 @@ def main():
                 ok += 1
                 total += n or 0
                 if not args.quiet:
-                    print(f'{os.path.basename(path)} -> {(n or 0)/1e6:.1f} MB')
+                    suffix = f' [exif: {exif_status}]' if args.exif else ''
+                    print(f'{os.path.basename(path)} -> {(n or 0)/1e6:.1f} MB{suffix}')
 
     dt = time.monotonic() - t0
     print(f'\n{ok} OK, {fail} errors, {total/2**20:.0f} MiB in {dt:.2f}s '
