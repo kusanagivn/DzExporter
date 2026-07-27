@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import struct
 import sys
 import time
@@ -645,11 +646,21 @@ def build_xmp_app1(tags: dict):
     return b'\xff\xe1' + struct.pack('>H', len(payload) + 2) + payload
 
 
-def _existing_app1_kinds(w: Window, off: int, length: int):
-    """Which of {'exif', 'xmp'} the candidate JPEG's own leading APP1
-    segments already carry (scanned up to a byte budget, not the whole
-    file), so we never insert a duplicate segment."""
-    found = set()
+_EXIF_APP1_ID = b'Exif\x00\x00'
+_XMP_APP1_ID = b'http://ns.adobe.com/xap/1.0/\x00'
+
+
+def _locate_app1_payloads(w: Window, off: int, length: int):
+    """Find the first APP1 EXIF and APP1 XMP segments in a JPEG's marker
+    chain (scanned up to a byte budget, not the whole file -- ratings
+    live in the header, never in the compressed scan data).
+
+    Returns {'exif': (payload_start, payload_end), 'xmp': (...)} with
+    absolute file offsets, identifier prefix already stripped, for
+    whichever kinds are found -- so callers can go straight from this
+    to `w.get(start, end - start)` on just the metadata bytes.
+    """
+    found = {}
     budget = min(length, HDR_WINDOW)
     try:
         head = w.get(off, budget)
@@ -673,12 +684,145 @@ def _existing_app1_kinds(w: Window, off: int, length: int):
             break
         if marker == 0xE1:
             payload = head[i + 4:i + 2 + seg_len]
-            if payload.startswith(b'Exif\x00\x00'):
-                found.add('exif')
-            elif payload.startswith(b'http://ns.adobe.com/xap/1.0/\x00'):
-                found.add('xmp')
+            if 'exif' not in found and payload.startswith(_EXIF_APP1_ID):
+                start = off + i + 4 + len(_EXIF_APP1_ID)
+                found['exif'] = (start, off + i + 2 + seg_len)
+            elif 'xmp' not in found and payload.startswith(_XMP_APP1_ID):
+                start = off + i + 4 + len(_XMP_APP1_ID)
+                found['xmp'] = (start, off + i + 2 + seg_len)
         i += 2 + seg_len
     return found
+
+
+def _existing_app1_kinds(w: Window, off: int, length: int):
+    """Which of {'exif', 'xmp'} the candidate JPEG's own leading APP1
+    segments already carry, so we never insert a duplicate segment."""
+    return set(_locate_app1_payloads(w, off, length).keys())
+
+
+# --------------------------------------------------------------------------
+# Rating reader (JPEG EXIF + XMP, and standalone .xmp sidecars) --
+# replaces shelling out to exiftool for Step 2's "Move Rating Photo".
+# --------------------------------------------------------------------------
+_RATING_TAGS = {0x4746: ('Rating', (3, 4))}  # Windows Rating, SHORT or LONG
+_XMP_RATING_RE = re.compile(rb'xmp:Rating(?:="(-?\d+)"|>(-?\d+)<)')
+
+
+def _exif_rating(w: Window, start: int, end: int):
+    """Rating from an embedded EXIF TIFF blob spanning [start, end) --
+    IFD0 tag 0x4746, the same convention Windows Explorer/exiftool use."""
+    try:
+        head = w.get(start, min(end - start, 8))
+        bo = head[:2]
+        e = '<' if bo == b'II' else '>' if bo == b'MM' else None
+        if e is None or struct.unpack(e + 'H', head[2:4])[0] != 42:
+            return None
+        ifd_off = start + struct.unpack(e + 'I', head[4:8])[0]
+    except Exception:
+        return None
+    return _read_ifd_tags(w, e, start, ifd_off, _RATING_TAGS).get('Rating')
+
+
+def _xmp_rating_from_bytes(data: bytes):
+    """xmp:Rating from raw XMP/RDF text, as either an attribute
+    (xmp:Rating="4") or an element (<xmp:Rating>4</xmp:Rating>)."""
+    match = _XMP_RATING_RE.search(data)
+    if not match:
+        return None
+    try:
+        return int(match.group(1) or match.group(2))
+    except ValueError:
+        return None
+
+
+def read_jpeg_rating(path):
+    """Rating for a JPEG file: prefer XMP over EXIF when both are
+    present (matches exiftool's own default resolution -- verified:
+    `exiftool -EXIF:Rating=2 -XMP:Rating=5 file.jpg` then plain
+    `-Rating` reports 5, not 2). None if neither is present/valid."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        size = os.fstat(fd).st_size
+        if size < 16:
+            return None
+        w = Window(fd, size)
+        if w.get(0, 2) != b'\xff\xd8':
+            return None
+        payloads = _locate_app1_payloads(w, 0, size)
+        if 'xmp' in payloads:
+            start, end = payloads['xmp']
+            try:
+                rating = _xmp_rating_from_bytes(w.get(start, end - start))
+            except Exception:
+                rating = None
+            if rating is not None:
+                return rating
+        if 'exif' in payloads:
+            start, end = payloads['exif']
+            return _exif_rating(w, start, end)
+        return None
+    except Exception:
+        return None
+    finally:
+        os.close(fd)
+
+
+def read_xmp_file_rating(path):
+    """xmp:Rating from a standalone .xmp sidecar file (plain XML text,
+    read within a bounded window -- these are always small)."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        size = os.fstat(fd).st_size
+        if size == 0:
+            return None
+        data = os.pread(fd, min(size, HDR_WINDOW), 0)
+        return _xmp_rating_from_bytes(data)
+    except Exception:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _is_apple_double(name: str) -> bool:
+    return name.startswith('._')
+
+
+def find_rated_files(folder, min_rating: int = 3, jobs: int | None = None) -> set:
+    """Stems (casefolded) of every .jpg/.jpeg/.xmp under `folder` (any
+    depth) whose Rating >= min_rating -- pure-Python replacement for the
+    old `exiftool -r -if '$Rating >= N' ...` batched call."""
+    targets = []
+    for dirpath, _dirnames, filenames in os.walk(folder):
+        for name in filenames:
+            if _is_apple_double(name):
+                continue
+            ext = os.path.splitext(name)[1].lower()
+            if ext not in ('.jpg', '.jpeg', '.xmp'):
+                continue
+            targets.append(os.path.join(dirpath, name))
+
+    if not targets:
+        return set()
+
+    def rate(path):
+        ext = os.path.splitext(path)[1].lower()
+        rating = read_xmp_file_rating(path) if ext == '.xmp' else read_jpeg_rating(path)
+        return path, rating
+
+    names = set()
+    workers = jobs or min(16, (os.cpu_count() or 4) * 2)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for path, rating in pool.map(rate, targets):
+            if rating is not None and rating >= min_rating:
+                stem = os.path.splitext(os.path.basename(path))[0]
+                names.add(stem.casefold())
+    return names
 
 
 # --------------------------------------------------------------------------

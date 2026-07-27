@@ -1,7 +1,6 @@
 import os
 import sys
 import shutil
-import subprocess
 import threading
 import queue
 from concurrent.futures import ThreadPoolExecutor
@@ -205,32 +204,6 @@ class ExporterApp:
         exiftool_path = base_dir / "exiftool" / binary_name
         return str(exiftool_path) if exiftool_path.is_file() else None
 
-    def find_rated_files(self, exiftool, folder, min_rating=3):
-        """Find JPEGs (embedded Rating) and .xmp sidecars (Rating in the XMP
-        itself) with Rating >= min_rating in one exiftool call, instead of
-        spawning a subprocess per file or hand-parsing XMP separately."""
-        cmd = [
-            exiftool,
-            "-r",
-            "-ext", "jpg",
-            "-ext", "jpeg",
-            "-ext", "xmp",
-            "-if", f"$Rating and $Rating >= {min_rating}",
-            "-p", "$Directory/$FileName",
-            "-q", "-q",
-            str(folder),
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        names = set()
-        for line in result.stdout.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            path = Path(line)
-            if not is_apple_double(path):
-                names.add(path.stem.casefold())
-        return names
-
     def extract(self, raw_file, out_folder, embed_exif=False):
         """Extract the embedded preview JPEG via rawprev (no exiftool needed):
         direct pread() of the metadata section + kernel-side copy_file_range(),
@@ -336,9 +309,6 @@ class ExporterApp:
     def _move_rating_photos_worker(self, src, dst):
         start_time = time.time()
         try:
-            exiftool = self.get_exiftool()
-            if not exiftool:
-                raise FileNotFoundError("Exiftool not found.")
             if not dst.is_dir():
                 raise FileNotFoundError(f"Output folder not found: {dst}")
 
@@ -367,8 +337,8 @@ class ExporterApp:
                     moved_files.setdefault(path.stem.casefold(), []).append(path)
 
             # Covers both JPEGs with an embedded Rating and .xmp sidecars,
-            # in one batched exiftool call rather than a subprocess per file.
-            ranked_names = self.find_rated_files(exiftool, dst, min_rating=3)
+            # scanned concurrently via rawprev (no exiftool dependency).
+            ranked_names = rawprev.find_rated_files(dst, min_rating=3)
             self.write(f"Found {len(ranked_names)} rated files (JPEG + XMP) in output folder")
 
             moved = 0
