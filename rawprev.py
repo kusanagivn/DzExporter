@@ -209,6 +209,45 @@ def walk_ifd(w: Window, e: str, base: int, ifd_off: int,
         ifd_off = nxt
 
 
+def _flat_ifd_entries(w: Window, e: str, ifd_off: int, limit: int = 400):
+    """{tag: raw4} for a flat IFD, for tags whose value is a single inline
+    LONG/IFD (fits in the 4-byte entry field) -- no blob/offset chasing."""
+    try:
+        n = struct.unpack(e + 'H', w.get(ifd_off, 2))[0]
+    except Exception:
+        return {}
+    if n <= 0 or n > limit:
+        return {}
+    entries = {}
+    for i in range(n):
+        try:
+            ent = w.get(ifd_off + 2 + i * 12, 12)
+        except Exception:
+            break
+        tag = struct.unpack_from(e + 'H', ent, 0)[0]
+        entries[tag] = struct.unpack_from(e + 'I', ent, 8)[0]
+    return entries
+
+
+def _olympus_preview(w: Window, e: str, base: int, ifd_off: int):
+    """Olympus/OM System MakerNote: CameraSettingsIFD (tag 0x2020) holds
+    PreviewImageStart (0x0101) / PreviewImageLength (0x0102). Both are
+    offsets relative to the maker note's own start (`base`), unlike
+    Canon/Sony/Pentax, which use file-relative offsets."""
+    top = _flat_ifd_entries(w, e, ifd_off)
+    cam_off = top.get(0x2020)
+    if cam_off is None:
+        return None
+    cam = _flat_ifd_entries(w, e, base + cam_off)
+    start, length = cam.get(0x0101), cam.get(0x0102)
+    if start is None or not length:
+        return None
+    img_off = base + start
+    if img_off < 0 or img_off + 3 > w.size:
+        return None
+    return Cand(img_off, length, 'olympus')
+
+
 def walk_makernote(w: Window, e: str, off: int, size: int,
                    cands: list, seen: set, depth: int):
     """Canon/Sony: flat IFD with file-relative offsets. Nikon: nested TIFF."""
@@ -232,8 +271,23 @@ def walk_makernote(w: Window, e: str, off: int, size: int,
         # Nikon tag 0x0011 -> offset to the preview IFD (relative to TIFF)
         return
 
-    # Canon / Sony / Pentax / Olympus: flat IFD with file-relative offsets.
-    # Some manufacturers insert a header before the IFD ("SONY DSC \0\0\0", "OLYMP\0",
+    if head[:5] == b'OLYMP' or head[:9] == b'OM SYSTEM':
+        # Olympus/OM System: flat IFD, but offsets are relative to `off`
+        # (the maker note start), not the file start. skip=8 is the
+        # classic "OLYMP\0" + 2-byte version header; skip=16 is the
+        # newer "OM SYSTEM\0\0\0" + "II" + 2-byte marker header.
+        for skip in (8, 16):
+            pos = off + skip
+            if pos + 6 > w.size:
+                continue
+            cand = _olympus_preview(w, e, off, pos)
+            if cand:
+                cands.append(cand)
+                return
+        return
+
+    # Canon / Sony / Pentax: flat IFD with file-relative offsets. Some
+    # manufacturers insert a header before the IFD ("SONY DSC \0\0\0",
     # "AOC\0", "Panasonic\0\0\0", etc.), so try several plausible positions.
     for skip in (0, 8, 10, 12, 14, 16):
         pos = off + skip
@@ -402,8 +456,44 @@ def scan_raf(w: Window) -> list:
 # --------------------------------------------------------------------------
 # Select + write output
 # --------------------------------------------------------------------------
+def _is_displayable_jpeg(w: Window, off: int, length: int) -> bool:
+    """True unless the stream's SOF marker is a lossless variant (SOF3/7/11/15).
+
+    Some DNGs (e.g. Leica) compress the raw CFA sensor data itself with
+    lossless JPEG and still tag it Compression=JPEG, so it passes the SOI
+    check and looks like a strip candidate -- but SOF3 isn't a format any
+    normal JPEG decoder (or this tool's consumers) can display. Reject it
+    in favor of the real baseline/progressive preview.
+    """
+    try:
+        head = w.get(off, min(length, HDR_WINDOW))
+    except Exception:
+        return False
+    i, n = 2, len(head)  # skip SOI (FFD8)
+    while i + 4 <= n:
+        if head[i] != 0xFF:
+            i += 1
+            continue
+        marker = head[i + 1]
+        if marker == 0xFF:
+            i += 1
+            continue
+        if marker in (0x00, 0xD8) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        if marker == 0xD9:  # EOI reached, no SOF found
+            break
+        seg_len = (head[i + 2] << 8) | head[i + 3]
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            return marker in (0xC0, 0xC1, 0xC2, 0xC9, 0xCA)
+        if seg_len < 2:
+            break
+        i += 2 + seg_len
+    return True  # inconclusive (SOF outside the scanned window): don't reject
+
+
 def valid_cands(w: Window, cands: list) -> list:
-    """Remove duplicates, validate SOI, and return a descending-size list."""
+    """Remove duplicates, validate SOI/SOF, and return a descending-size list."""
     ok, seen = [], set()
     for c in cands:
         if c.len < 1024 or c.off < 0 or c.off + c.len > w.size:
@@ -414,6 +504,8 @@ def valid_cands(w: Window, cands: list) -> list:
             if w.get(c.off, 3) != b'\xff\xd8\xff':
                 continue
         except Exception:
+            continue
+        if not _is_displayable_jpeg(w, c.off, c.len):
             continue
         seen.add(c.off)
         ok.append(c)
