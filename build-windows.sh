@@ -28,8 +28,6 @@ command -v "$PYTHON" >/dev/null 2>&1 || fail "Không tìm thấy Python: $PYTHON
 [[ -f "$SPEC_FILE" ]] || fail "Không tìm thấy $SPEC_FILE"
 [[ -f "$ROOT_DIR/exporter.py" ]] || fail "Không tìm thấy exporter.py"
 [[ -f "$ROOT_DIR/icon.ico" ]] || fail "Không tìm thấy icon.ico"
-[[ -f "$ROOT_DIR/exiftool/exiftool.exe" ]] || fail "Không tìm thấy exiftool/exiftool.exe"
-[[ -d "$ROOT_DIR/exiftool/exiftool_files" ]] || fail "Không tìm thấy exiftool/exiftool_files (bắt buộc để exiftool.exe chạy được)"
 
 "$PYTHON" -c 'import tkinter' >/dev/null 2>&1 \
     || fail "Python hiện tại không có tkinter. Hãy dùng bản Python cài từ python.org (có sẵn tkinter)."

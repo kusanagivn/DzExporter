@@ -9,7 +9,7 @@ a = Analysis(
     ["exporter.py"],
     pathex=[],
     binaries=[],
-    datas=[("dz_logo.png", "."), ("exiftool", "exiftool")],
+    datas=[("dz_logo.png", ".")],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

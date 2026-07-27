@@ -5,3 +5,6 @@ __pycache__/
 build/
 dist/
 testraw/
+# exiftool is no longer bundled/required at runtime; kept here only as an
+# optional local tool for testing/comparing against rawprev.py.
+exiftool/
