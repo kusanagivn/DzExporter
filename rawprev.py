@@ -20,6 +20,11 @@ Concept
   4. Process files concurrently. The workload consists almost entirely
      of system calls, which release the GIL, so threads scale well.
 
+Steps 2 and 3 are POSIX-only optimizations. On Windows they are simply
+skipped: pread() falls back to lseek+read (see _pread) and the copy runs
+through the ordinary read/write path, so results are identical -- only the
+throughput of the fast path is lost.
+
 Supported formats:
 CR2, CR3, NEF, ARW/SR2, DNG, ORF, RW2, RAF, PEF, and other
 TIFF-based RAW formats.
@@ -44,6 +49,12 @@ HDR_WINDOW = 128 * 1024          # default metadata read window
 MIN_BLOB = 8 * 1024              # only inspect tags with data larger than 8 KB
 CHUNK = 4 * 1024 * 1024          # chunk size for the fallback path
 
+# Windows opens file descriptors in text mode by default, which translates
+# CRLF and stops at Ctrl-Z (0x1A) -- silently corrupting JPEG bytes. Every
+# os.open() here is binary.
+_O_BINARY = getattr(os, 'O_BINARY', 0)
+_HAVE_PREAD = hasattr(os, 'pread')
+
 TYPE_SIZE = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2,
              9: 4, 10: 8, 11: 4, 12: 8, 13: 4, 16: 8, 17: 8, 18: 8}
 TYPE_FMT = {1: 'B', 2: 'B', 3: 'H', 4: 'I', 6: 'b', 7: 'B',
@@ -57,6 +68,34 @@ RAW_EXTS = {'.cr2', '.cr3', '.crw', '.nef', '.nrw', '.arw', '.srf', '.sr2',
 # --------------------------------------------------------------------------
 # Read files using a sliding window: never mmap the entire file, no readahead
 # --------------------------------------------------------------------------
+def _pread(fd, n: int, off: int) -> bytes:
+    """Positional read that does not disturb the fd's own seek offset.
+
+    os.pread() is POSIX-only; on Windows it does not exist at all, so fall
+    back to lseek+read. That fallback is safe here only because no file
+    descriptor is ever shared between threads -- process(), read_jpeg_rating()
+    and read_xmp_file_rating() each open, use and close their own fd -- so
+    there is no seek position to race over.
+
+    Unlike a bare read(), this loops until `n` bytes are collected or EOF is
+    hit, since callers treat a short return as "the file ended here".
+    """
+    if _HAVE_PREAD:
+        return os.pread(fd, n, off)
+    os.lseek(fd, off, os.SEEK_SET)
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        block = os.read(fd, remaining)
+        if not block:
+            break
+        chunks.append(block)
+        remaining -= len(block)
+    if not chunks:
+        return b''
+    return chunks[0] if len(chunks) == 1 else b''.join(chunks)
+
+
 class Window:
     __slots__ = ('fd', 'size', 'base', 'buf')
 
@@ -64,7 +103,7 @@ class Window:
         self.fd = fd
         self.size = size
         self.base = 0
-        self.buf = os.pread(fd, min(HDR_WINDOW, size), 0)
+        self.buf = _pread(fd, min(HDR_WINDOW, size), 0)
 
     def get(self, off: int, n: int) -> bytes:
         if off < 0 or n <= 0 or off + n > self.size:
@@ -73,11 +112,11 @@ class Window:
         if rel >= 0 and rel + n <= len(self.buf):
             return self.buf[rel:rel + n]
         if n > HDR_WINDOW:                       # large request -> read directly
-            return os.pread(self.fd, n, off)
+            return _pread(self.fd, n, off)
         start = (off // 4096) * 4096             # align to the page boundary
         length = min(HDR_WINDOW, self.size - start)
         self.base = start
-        self.buf = os.pread(self.fd, length, start)
+        self.buf = _pread(self.fd, length, start)
         rel = off - start
         return self.buf[rel:rel + n]
 
@@ -741,7 +780,7 @@ def read_jpeg_rating(path):
     `exiftool -EXIF:Rating=2 -XMP:Rating=5 file.jpg` then plain
     `-Rating` reports 5, not 2). None if neither is present/valid."""
     try:
-        fd = os.open(path, os.O_RDONLY)
+        fd = os.open(path, os.O_RDONLY | _O_BINARY)
     except OSError:
         return None
     try:
@@ -774,14 +813,14 @@ def read_xmp_file_rating(path):
     """xmp:Rating from a standalone .xmp sidecar file (plain XML text,
     read within a bounded window -- these are always small)."""
     try:
-        fd = os.open(path, os.O_RDONLY)
+        fd = os.open(path, os.O_RDONLY | _O_BINARY)
     except OSError:
         return None
     try:
         size = os.fstat(fd).st_size
         if size == 0:
             return None
-        data = os.pread(fd, min(size, HDR_WINDOW), 0)
+        data = _pread(fd, min(size, HDR_WINDOW), 0)
         return _xmp_rating_from_bytes(data)
     except Exception:
         return None
@@ -1028,7 +1067,8 @@ def pick(w: Window, cands: list, nth: int = 1, smallest: bool = False):
 
 def copy_out(fd_in: int, off: int, length: int, out_path: str,
              prefix: bytes = b'') -> int:
-    fd_out = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    fd_out = os.open(out_path,
+                     os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_BINARY, 0o644)
     try:
         written_prefix = os.write(fd_out, prefix) if prefix else 0
         remaining, src = length, off
@@ -1044,7 +1084,7 @@ def copy_out(fd_in: int, off: int, length: int, out_path: str,
                 src += n
                 remaining -= n
         while remaining > 0:                      # fallback / remaining data
-            buf = os.pread(fd_in, min(CHUNK, remaining), src)
+            buf = _pread(fd_in, min(CHUNK, remaining), src)
             if not buf:
                 break
             os.write(fd_out, buf)
@@ -1068,7 +1108,7 @@ def process(path: str, out_dir: str | None, nth: int, smallest: bool,
                              found (e.g. CR3/RAF gaps) or building the
                              segment failed
     """
-    fd = os.open(path, os.O_RDONLY)
+    fd = os.open(path, os.O_RDONLY | _O_BINARY)
     try:
         size = os.fstat(fd).st_size
         if size < 1024:
@@ -1149,7 +1189,7 @@ def process(path: str, out_dir: str | None, nth: int, smallest: bool,
         if to_stdout:
             written, src, rem = 0, best.off, best.len
             while rem > 0:
-                buf = os.pread(fd, min(CHUNK, rem), src)
+                buf = _pread(fd, min(CHUNK, rem), src)
                 if not buf:
                     break
                 sys.stdout.buffer.write(buf)
