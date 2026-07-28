@@ -34,7 +34,7 @@ class ExporterApp:
     def __init__(self, root):
         self.root = root
         self.root.title("DzExporter")
-        self.root.geometry("800x620")
+        self.root.geometry("800x650")
 
         self.input_dir = tk.StringVar()
         self.output_dir = tk.StringVar()
