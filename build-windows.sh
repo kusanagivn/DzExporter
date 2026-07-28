@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
 
-# Build exporter.exe cho Windows bằng PyInstaller.
+# Build exporter.exe (và DzExporter-<ver>-x64.msi) cho Windows bằng PyInstaller.
 # Chạy script này TRÊN MÁY WINDOWS (Git Bash / MSYS2), vì PyInstaller không
 # hỗ trợ cross-compile — không thể build .exe từ macOS/Linux.
 # Có thể chọn Python khác bằng: PYTHON=/path/to/python ./build-windows.sh
+#
+# Bước đóng gói MSI cần WiX v3; make_msi.py tự tải về .wix/ nếu chưa có.
+# Bỏ qua bước này bằng: ./build-windows.sh --no-msi
 
 set -Eeuo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON="${PYTHON:-python}"
 SPEC_FILE="$ROOT_DIR/exporter.spec"
+BUILD_MSI=1
+[[ "${1:-}" == "--no-msi" ]] && BUILD_MSI=0
 
 fail() {
     echo "Lỗi: $*" >&2
@@ -48,6 +53,13 @@ echo "==> Chạy PyInstaller"
 
 EXE_PATH="$ROOT_DIR/dist/DzExporter/DzExporter.exe"
 [[ -f "$EXE_PATH" ]] || fail "Build hoàn tất nhưng không tìm thấy: $EXE_PATH"
+
+if (( BUILD_MSI )); then
+    echo "==> Đóng gói MSI"
+    "$PYTHON" "$ROOT_DIR/make_msi.py" || fail "Đóng gói MSI thất bại."
+else
+    echo "==> Bỏ qua bước đóng gói MSI (--no-msi)"
+fi
 
 echo
 echo "Build thành công:"

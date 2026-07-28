@@ -2,19 +2,25 @@
 setlocal EnableDelayedExpansion
 chcp 65001 >nul
 
-rem Build DzExporter.exe cho Windows bang PyInstaller.
+rem Build DzExporter.exe (va DzExporter-<ver>-x64.msi) cho Windows.
 rem Chay truc tiep bang Command Prompt hoac PowerShell tren may Windows
 rem (khong can Git Bash/MSYS2). PyInstaller khong ho tro cross-compile,
 rem nen khong the build .exe tu macOS/Linux.
 rem Co the chon Python khac bang:
 rem   set PYTHON=C:\path\to\python.exe
 rem   build-windows.bat
+rem
+rem Buoc dong goi MSI can WiX v3; make_msi.py tu tai ve .wix\ neu chua co.
+rem Bo qua buoc nay bang:  build-windows.bat --no-msi
 
 set "ROOT_DIR=%~dp0"
 if "%ROOT_DIR:~-1%"=="\" set "ROOT_DIR=%ROOT_DIR:~0,-1%"
 
 if not defined PYTHON set "PYTHON=python"
 set "SPEC_FILE=%ROOT_DIR%\exporter.spec"
+
+set "BUILD_MSI=1"
+if /i "%~1"=="--no-msi" set "BUILD_MSI=0"
 
 echo ==^> Dang build DzExporter cho Windows
 echo     Thu muc du an: %ROOT_DIR%
@@ -70,6 +76,17 @@ set "EXE_PATH=%ROOT_DIR%\dist\DzExporter\DzExporter.exe"
 if not exist "%EXE_PATH%" (
     echo Loi: Build hoan tat nhung khong tim thay: %EXE_PATH%
     exit /b 1
+)
+
+if "%BUILD_MSI%"=="0" (
+    echo ==^> Bo qua buoc dong goi MSI ^(--no-msi^)
+) else (
+    echo ==^> Dong goi MSI
+    "%PYTHON%" "%ROOT_DIR%\make_msi.py"
+    if errorlevel 1 (
+        echo Loi: Dong goi MSI that bai.
+        exit /b 1
+    )
 )
 
 echo.

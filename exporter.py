@@ -13,6 +13,10 @@ from PIL import Image
 
 import rawprev
 
+# Single source of truth for the app version: shown in the footer below and
+# read by make_msi.py (which normalizes it to the numeric form MSI requires).
+__version__ = "0.1-beta"
+
 RAW_EXTENSIONS = {
     ".arw", ".cr2", ".cr3", ".nef", ".raf",
     ".rw2", ".orf", ".dng", ".pef", ".srw"
@@ -125,7 +129,7 @@ class ExporterApp:
         footer.pack(fill="x", side="bottom", padx=10, pady=(0, 8))
         tk.Label(
             footer,
-            text="Created by Dzung Tran Photography - Version 0.1-beta",
+            text=f"Created by Dzung Tran Photography - Version {__version__}",
             fg="gray",
         ).pack()
 

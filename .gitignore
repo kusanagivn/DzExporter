@@ -8,3 +8,5 @@ testraw/
 # exiftool is no longer bundled/required at runtime; kept here only as an
 # optional local tool for testing/comparing against rawprev.py.
 exiftool/
+# WiX v3 binaries, downloaded on demand by make_msi.py.
+.wix/
