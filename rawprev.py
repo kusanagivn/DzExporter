@@ -4,7 +4,6 @@ rawprev.py - Extract embedded JPEG previews (JpgFromRaw / PreviewImage)
 from RAW files.
 
 Concept
-(similar to cdown's jpgfromraw, but implemented in Python):
 
   1. Read ONLY the required metadata section (about the first 64 KB
      of the file) using os.pread().

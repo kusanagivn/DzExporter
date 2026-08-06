@@ -3,15 +3,27 @@
 # Script để chạy Embedded JPEG Exporter
 # Đảm bảo rằng script này nằm trong cùng thư mục với exporter.py
 
+ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+cd "$ROOT_DIR"
+
 echo "Kiểm tra môi trường Python..."
 echo "============================"
 
+# Ưu tiên dùng Python trong .venv của project (đã cài sẵn Pillow, ...)
+if [[ -z "${PYTHON:-}" && -x "$ROOT_DIR/.venv/bin/python3" ]]; then
+    PYTHON="$ROOT_DIR/.venv/bin/python3"
+else
+    PYTHON="${PYTHON:-python3}"
+fi
+
 # Kiểm tra xem Python có tồn tại không
-if ! command -v python3 &> /dev/null
+if ! command -v "$PYTHON" &> /dev/null
 then
     echo "Python3 không được cài đặt. Vui lòng cài đặt Python3 trước khi chạy script này."
     exit 1
 fi
+
+echo "Dùng Python: $PYTHON"
 
 # Kiểm tra xem exporter.py có tồn tại không
 if [ ! -f "exporter.py" ]; then
@@ -19,9 +31,22 @@ if [ ! -f "exporter.py" ]; then
     exit 1
 fi
 
+# Kiểm tra xem có thư viện Pillow (PIL) không, tự cài nếu thiếu
+echo "Kiểm tra thư viện Pillow (PIL)..."
+if ! "$PYTHON" -c "import PIL" &> /dev/null; then
+    echo "Chưa có Pillow, đang cài đặt..."
+    if ! "$PYTHON" -m pip install --quiet Pillow; then
+        echo "LỖI: Không cài được Pillow tự động."
+        echo "Hãy cài thủ công bằng lệnh:"
+        echo "   $PYTHON -m pip install Pillow"
+        exit 1
+    fi
+    echo "Đã cài Pillow thành công."
+fi
+
 # Kiểm tra xem có hỗ trợ tkinter không
 echo "Kiểm tra hỗ trợ tkinter..."
-if ! python3 -c "import tkinter; print('tkinter available')" &> /dev/null; then
+if ! "$PYTHON" -c "import tkinter; print('tkinter available')" &> /dev/null; then
     echo "LỖI: Môi trường Python hiện tại không hỗ trợ tkinter (module _tkinter không có sẵn)"
     echo ""
     echo "Các giải pháp:"
@@ -43,6 +68,6 @@ echo "Môi trường hỗ trợ tkinter, đang chạy ứng dụng..."
 echo "================================================"
 
 # Chạy exporter.py
-python3 exporter.py
+"$PYTHON" exporter.py
 
 echo "Kết thúc chương trình."

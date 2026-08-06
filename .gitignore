@@ -10,3 +10,4 @@ testraw/
 exiftool/
 # WiX v3 binaries, downloaded on demand by make_msi.py.
 .wix/
+*.zip

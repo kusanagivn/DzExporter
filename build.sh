@@ -6,7 +6,11 @@
 set -Eeuo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-PYTHON="${PYTHON:-python3}"
+if [[ -z "${PYTHON:-}" && -x "$ROOT_DIR/.venv/bin/python3" ]]; then
+    PYTHON="$ROOT_DIR/.venv/bin/python3"
+else
+    PYTHON="${PYTHON:-python3}"
+fi
 SPEC_FILE="$ROOT_DIR/exporter.spec"
 
 fail() {

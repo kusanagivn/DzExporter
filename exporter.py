@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import shutil
 import threading
@@ -22,6 +23,10 @@ RAW_EXTENSIONS = {
     ".rw2", ".orf", ".dng", ".pef", ".srw"
 }
 
+# Accepted separators between file names in the "File list" textarea:
+# ";", ",", "|", "/", whitespace (spaces, tabs, newlines/Enter).
+FILE_LIST_SEPARATOR_PATTERN = re.compile(r"[;,|/\s]+")
+
 def is_apple_double(path):
     """AppleDouble sidecar files (e.g. "._IMG_1234.CR2") created by macOS."""
     return path.name.startswith("._")
@@ -43,6 +48,7 @@ class ExporterApp:
         self.input_dir = tk.StringVar()
         self.output_dir = tk.StringVar()
         self.embed_exif = tk.BooleanVar(value=True)
+        self.only_raw_file = tk.BooleanVar(value=True)
         self.log_queue = queue.Queue()
 
         self.build_ui()
@@ -114,6 +120,35 @@ class ExporterApp:
         )
         self.move_btn.pack(fill="x", padx=10, pady=10)
         notebook.add(step2, text="Step 2: Move Rated")
+
+        step3 = tk.Frame(notebook)
+        tk.Label(
+            step3,
+            text="Nhập tên các file muốn chọn (đúng tên, kèm đuôi file), cách nhau bằng "
+                 "\";\", \",\", \"|\", \"/\", dấu cách hoặc xuống dòng, "
+                 "sau đó move các file khớp tên trong Input Folder vào Input Folder/Selected.",
+            wraplength=700,
+            justify="left",
+        ).pack(anchor="w", padx=10, pady=(10, 6))
+
+        tk.Label(step3, text="File list").pack(anchor="w", padx=10, pady=(0, 2))
+        self.file_list_text = tk.Text(step3, height=6)
+        self.file_list_text.pack(fill="x", padx=10, pady=(0, 6))
+
+        tk.Checkbutton(
+            step3,
+            text="Only Raw File",
+            variable=self.only_raw_file,
+        ).pack(anchor="w", padx=10, pady=(0, 6))
+
+        self.move_file_list_btn = tk.Button(
+            step3,
+            text="Move File List",
+            height=2,
+            command=self.move_file_list
+        )
+        self.move_file_list_btn.pack(fill="x", padx=10, pady=10)
+        notebook.add(step3, text="Step 3: Move File List")
 
         log_frame = tk.Frame(self.root)
         log_frame.pack(fill="both", expand=True, padx=10, pady=(0, 6))
@@ -320,6 +355,33 @@ class ExporterApp:
         except Exception as error:
             self.write(f"ERROR starting move: {error}")
 
+    def move_file_list(self):
+        input_dir = self.input_dir.get().strip()
+
+        if not input_dir or not os.path.isdir(input_dir):
+            self.write("ERROR: Please select a valid input folder.")
+            self.root.after(0, lambda: messagebox.showerror("Error", "Please select a valid input folder."))
+            return
+
+        raw_text = self.file_list_text.get("1.0", "end").strip()
+        file_names = [name for name in FILE_LIST_SEPARATOR_PATTERN.split(raw_text) if name]
+
+        if not file_names:
+            self.write("ERROR: Please enter at least one file name.")
+            self.root.after(0, lambda: messagebox.showerror("Error", "Please enter at least one file name."))
+            return
+
+        only_raw_file = self.only_raw_file.get()
+
+        try:
+            threading.Thread(
+                target=self._move_file_list_worker,
+                args=(Path(input_dir).expanduser(), file_names, only_raw_file),
+                daemon=True,
+            ).start()
+        except Exception as error:
+            self.write(f"ERROR starting move: {error}")
+
     def _move_rating_photos_worker(self, src, dst):
         start_time = time.time()
         try:
@@ -391,6 +453,81 @@ class ExporterApp:
             self.write(f"Failed: {failed}")
             self.write(f"Total time: {format_time(time.time() - start_time)}")
             self.write("============================================")
+        except Exception as error:
+            self.write(f"MOVE ERROR: {error}")
+            self.root.after(
+                0,
+                lambda error_message=str(error): messagebox.showerror(
+                    "Error", error_message
+                ),
+            )
+
+    def _move_file_list_worker(self, src, file_names, only_raw_file=True):
+        start_time = time.time()
+        try:
+            selected_dir = src / "Selected"
+            selected_dir.mkdir(parents=True, exist_ok=True)
+
+            # Build the input index once. Do not scan Selected again.
+            input_files = {}
+            for path in src.rglob("*"):
+                if (
+                    path.is_file()
+                    and path.parent != selected_dir
+                    and (not only_raw_file or path.suffix.lower() in RAW_EXTENSIONS)
+                    and not is_apple_double(path)
+                ):
+                    input_files.setdefault(path.name.casefold(), []).append(path)
+
+            # Files already moved by a previous run — still valid, not an error.
+            moved_files = {}
+            for path in selected_dir.rglob("*"):
+                if (
+                    path.is_file()
+                    and (not only_raw_file or path.suffix.lower() in RAW_EXTENSIONS)
+                    and not is_apple_double(path)
+                ):
+                    moved_files.setdefault(path.name.casefold(), []).append(path)
+
+            self.write(f"Requested {len(file_names)} file name(s)")
+
+            moved = 0
+            already_moved = 0
+            missing = 0
+            failed = 0
+            for name in file_names:
+                key = name.casefold()
+                matches = input_files.get(key, [])
+                if not matches:
+                    previously_moved = moved_files.get(key, [])
+                    if previously_moved:
+                        already_moved += len(previously_moved)
+                        for path in previously_moved:
+                            self.write(f"Already moved: {path.name}")
+                    else:
+                        missing += 1
+                        self.write(f"Not found in input: {name}")
+                    continue
+                for source in matches:
+                    destination = selected_dir / source.name
+                    if destination.exists():
+                        destination = selected_dir / f"{source.stem}_{source.suffix.lstrip('.')}{source.suffix}"
+                    try:
+                        shutil.move(str(source), str(destination))
+                        moved += 1
+                        self.write(f"Moved: {source.name}")
+                    except OSError as error:
+                        failed += 1
+                        self.write(f"ERROR moving {source.name}: {error}")
+
+            self.write("========== MOVE FILE LIST DONE ==========")
+            self.write(f"Requested: {len(file_names)}")
+            self.write(f"Moved: {moved}")
+            self.write(f"Already moved: {already_moved}")
+            self.write(f"Not found: {missing}")
+            self.write(f"Failed: {failed}")
+            self.write(f"Total time: {format_time(time.time() - start_time)}")
+            self.write("==========================================")
         except Exception as error:
             self.write(f"MOVE ERROR: {error}")
             self.root.after(
