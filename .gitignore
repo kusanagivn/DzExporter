@@ -1,13 +1,29 @@
+# Operating system and editor files
 .DS_Store
-__pycache__/
-*.pyc
+._*
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+
+# Python environments and caches
 .venv/
-build/
-dist/
-testraw/
-# exiftool is no longer bundled/required at runtime; kept here only as an
-# optional local tool for testing/comparing against rawprev.py.
-exiftool/
-# WiX v3 binaries, downloaded on demand by make_msi.py.
-.wix/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Build output and downloaded packaging tools
+/build/
+/dist/
+/.wix/
+*.dmg
+*.msi
+*.exe
 *.zip
+
+# Local test data and tools
+/testraw/
+/exiftool/
+/bridge_preview_ui.py

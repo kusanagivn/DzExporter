@@ -248,8 +248,7 @@ def build_wxs(source_dir: Path, version: str) -> tuple[ET.ElementTree, int]:
                   {"Id": "WIXUI_INSTALLDIR", "Value": "INSTALLFOLDER"})
     ui = ET.SubElement(product, "UI")
     ET.SubElement(ui, "UIRef", {"Id": "WixUI_InstallDir"})
-    # Skip the license page: WixUIExtension would otherwise show its
-    # placeholder EULA, and this app ships no license text.
+    # Skip the default WiX EULA. The application bundle includes the MIT license.
     for dialog, control, value, order in (
         ("WelcomeDlg", "Next", "InstallDirDlg", "2"),
         ("InstallDirDlg", "Back", "WelcomeDlg", "2"),

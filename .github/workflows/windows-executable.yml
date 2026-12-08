@@ -1,0 +1,57 @@
+name: Build Windows executable
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          architecture: x64
+
+      - name: Build the standalone executable
+        shell: pwsh
+        run: |
+          python -m pip install -r requirements-build.txt
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name DzExporter `
+            --icon icon.ico --add-data 'dz_logo.png:.' --add-data 'LICENSE:.' exporter.py
+          python -c "from pathlib import Path; from PyInstaller.archive.readers import CArchiveReader; archive = CArchiveReader('dist/DzExporter.exe'); assert archive.extract('LICENSE') == Path('LICENSE').read_bytes()"
+
+      - name: Verify the Windows app opens
+        shell: pwsh
+        run: |
+          $smokeDir = Join-Path $env:RUNNER_TEMP 'dzexporter-smoke'
+          New-Item -ItemType Directory -Path $smokeDir | Out-Null
+          Copy-Item dist/DzExporter.exe $smokeDir
+          $app = Start-Process -FilePath (Join-Path $smokeDir 'DzExporter.exe') -WorkingDirectory $smokeDir -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(30)
+            do {
+              Start-Sleep -Milliseconds 500
+              $window = Get-Process DzExporter -ErrorAction SilentlyContinue |
+                Where-Object MainWindowTitle -eq 'DzExporter' | Select-Object -First 1
+            } until ($window -or $app.HasExited -or (Get-Date) -ge $deadline)
+            if (-not $window) { throw 'DzExporter did not open its main window.' }
+            $null = $window.CloseMainWindow()
+            if (-not $app.WaitForExit(5000)) { throw 'DzExporter did not exit after its window closed.' }
+            if ($app.ExitCode -ne 0) { throw "DzExporter exited with status $($app.ExitCode)." }
+          } finally {
+            Get-Process DzExporter -ErrorAction SilentlyContinue | Stop-Process -Force
+          }
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: DzExporter-windows-x64
+          path: dist/DzExporter.exe
+          if-no-files-found: error
